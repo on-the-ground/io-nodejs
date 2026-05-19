@@ -1,6 +1,6 @@
 {
   "name": "@on-the-ground/io-nodejs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Node.js bridge for the Io language WASM runtime",
   "keywords": [
@@ -12,16 +12,23 @@
   ],
   "author": "Joohyung Park <joohyung-park@on-the-ground.org>",
   "license": "MIT",
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "files": [
     "bridge.mjs",
+    "bridge.d.ts",
     "js-yielder.io",
     "README.md",
     "LICENSE"
   ],
   "main": "./bridge.mjs",
+  "types": "./bridge.d.ts",
   "exports": {
-    ".": "./bridge.mjs"
+    ".": {
+      "import": "./bridge.mjs",
+      "types": "./bridge.d.ts"
+    }
   },
   "scripts": {
     "test": "node test-future.mjs",
@@ -29,7 +36,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/on-the-ground/io-nodejs"
+    "url": "git+https://github.com/on-the-ground/io-nodejs.git"
   },
   "bugs": {
     "url": "https://github.com/on-the-ground/io-nodejs/issues"
