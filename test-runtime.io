@@ -138,3 +138,4 @@ Lobby printText := method(args, args at("text") print; "printed")
 Lobby outputBufferLength := method(args,
     jsfunction("return globalThis[Symbol.for('@on-the-ground/io-nodejs/outputBufferLength')]()") call
 )
+Lobby bigResult := method(args, "x" repeated(args at("size")))

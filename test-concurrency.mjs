@@ -225,6 +225,14 @@ test("concurrent calls convert results and reject methods like serial calls", { 
 	assert.equal(await ioCall("echo", { value: "still fine" }), "still fine");
 });
 
+test("a result that cannot be sent back rejects the call instead of leaving it in flight", { timeout: 5000 }, async (t) => {
+	await start(t);
+	assert.equal((await ioCall("bigResult", { size: 1024 })).length, 1024);
+	await assert.rejects(ioCall("bigResult", { size: 128 * 1024 }), /serialization overflow/);
+	// The slot was released: two more calls fit.
+	assert.deepEqual(await Promise.all([ioCall("echo", { value: "a" }), ioCall("echo", { value: "b" })]), ["a", "b"]);
+});
+
 test("options are validated", async (t) => {
 	await assert.rejects(loadIo({ concurrency: 0 }), RangeError);
 	await start(t);

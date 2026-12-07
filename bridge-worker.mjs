@@ -30,7 +30,11 @@ Lobby __io_bridge := Object clone do(
 			// Read r with getSlot: sending a message to a method value would run it.
 			r = if(getSlot("r") isNil, "", getSlot("r") asString)
 		)
-		if(e, done call(false, "Exception: " .. e error), done call(true, r))
+		if(e, done call(false, "Exception: " .. e error),
+			// Sending the result can fail too (it may not fit the JS bridge). Report that
+			// instead of leaving the call unsettled.
+			e = try(done call(true, r))
+			if(e, done call(false, "Exception: " .. e error)))
 	)
 )
 nil
