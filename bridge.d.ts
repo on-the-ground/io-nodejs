@@ -1,4 +1,7 @@
-/** A worker owns one Io VM and processes one public job at a time. */
+/**
+ * A worker owns one Io VM. With `concurrency: 1` (the default) it runs one public job
+ * at a time. Above 1, up to that many `ioCall` jobs run at once as separate Io coroutines.
+ */
 export interface LoadIoOptions {
   /** Number of independent worker VMs. Defaults to 2. */
   workers?: number;
@@ -9,11 +12,28 @@ export interface LoadIoOptions {
   /** Milliseconds per VM time slice. Defaults to 0 (no time slicing). */
   timeSlice?: number;
   /**
-   * Foreground job deadline in milliseconds, measured from dispatch.
-   * Defaults to 0 (disabled). A timeout rejects with code ERR_IO_TIMEOUT.
+   * Job deadline in milliseconds, measured from dispatch. Defaults to 0 (disabled).
+   * A timeout rejects with code ERR_IO_TIMEOUT. An exclusive job (every job when
+   * `concurrency` is 1, and every `ioEval`) is interrupted. A concurrent `ioCall` is
+   * only a caller deadline: it keeps running, and keeps its slot, until Io finishes it.
    * Detached coroutines can keep running if the worker is reused.
    */
   timeoutMs?: number;
+  /**
+   * Maximum `ioCall` jobs in flight per worker. Defaults to 1, which runs each call as
+   * the worker's only evaluation. Above 1, calls run as separate coroutines and can
+   * interleave at every `await`; use `key` for calls that share VM state.
+   */
+  concurrency?: number;
+}
+
+export interface IoJobOptions {
+  /**
+   * Jobs with the same key always run on the same worker, one at a time, in submission
+   * order. Use it for calls that read or write VM-local state. A worker replaced after a
+   * crash or exit starts with fresh state for its keys.
+   */
+  key?: string | number;
 }
 
 export interface IoEvalResult {
@@ -37,10 +57,15 @@ export declare function loadIo(wasmPath: string | undefined, options?: LoadIoOpt
 export declare function ioCall(
   method: string,
   args?: Record<string, unknown> | Map<string, unknown>,
+  options?: IoJobOptions,
 ): Promise<string>;
 
-/** Evaluate source on an available worker. Background output in that VM can be included. */
-export declare function ioEval(code: string): Promise<IoEvalResult>;
+/**
+ * Evaluate source on an available worker. It waits until no other job is in flight
+ * on that worker and holds it exclusively. Output of detached coroutines in that VM
+ * can still be included.
+ */
+export declare function ioEval(code: string, options?: IoJobOptions): Promise<IoEvalResult>;
 
 /** Stop the workers and reject all queued and in-flight jobs. Safe to call repeatedly. */
 export declare function closeIo(): Promise<void>;

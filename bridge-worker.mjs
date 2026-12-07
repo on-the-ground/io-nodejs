@@ -12,6 +12,29 @@ nil
 `;
 const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result"];
 
+// Concurrent calls: each runs in its own coroutine and reports back through `done`.
+// Same method check and result conversion as CALL_SOURCE. Not a Block, so ioCall cannot reach it.
+const BRIDGE_SOURCE = `
+Lobby __io_bridge := Object clone do(
+	spawn := method(name, args, done,
+		coroDoLater(
+			r := nil
+			e := try(
+				if(Lobby hasLocalSlot(name) not, Exception raise("Unknown Lobby method: " .. name))
+				if((Lobby getSlot(name) type != "Block") or(Lobby getSlot(name) isActivatable not),
+					Exception raise("Unknown Lobby method: " .. name))
+				r = Lobby perform(name asSymbol, args)
+				r = if(r isNil, "", r asString)
+			)
+			if(e, done call(false, "Exception: " .. e error), done call(true, r))
+		)
+		nil
+	)
+)
+nil
+`;
+const EXIT_POLL_MS = 25;
+
 async function compileWasm(path) {
 	const wasm = await WebAssembly.compile(await readFile(path));
 	const functions = new Set(WebAssembly.Module.exports(wasm)
@@ -45,10 +68,61 @@ try {
 vm.onOutput(writeOutput);
 let activeId;
 
+const setup = await vm.eval(BRIDGE_SOURCE);
+if (setup.status !== 0) throw new Error(`Failed to set up Io call bridge: ${setup.output.trim()}`);
+const bridge = vm.lobby.__io_bridge();
+const spawned = new Set();
+let exitPoll;
+let exitReported = false;
+
+const toMap = args => args instanceof Map ? args : new Map(Object.entries(args));
+
+/**
+ * A coroutine that calls `System exit` never reports back, and neither do the other
+ * coroutines of that VM. Watch for it while concurrent calls are in flight.
+ */
+function reportExit() {
+	const exitCode = vm.exitCode;
+	if (exitCode === null || exitReported) return exitCode !== null;
+	exitReported = true;
+	clearInterval(exitPoll);
+	parentPort.postMessage({ exited: true, exitCode });
+	return true;
+}
+
+function finishSpawned(id, response) {
+	if (!spawned.delete(id)) return;
+	if (spawned.size === 0) {
+		clearInterval(exitPoll);
+		exitPoll = undefined;
+	}
+	if (vm.exitCode !== null) {
+		reportExit();
+		return;
+	}
+	parentPort.postMessage({ id, ...response, exitCode: null });
+}
+
+function spawnCall(job) {
+	spawned.add(job.id);
+	exitPoll ??= setInterval(reportExit, EXIT_POLL_MS);
+	try {
+		bridge.spawn(job.method, toMap(job.args), (ok, value) => {
+			if (ok && typeof value !== "string") {
+				finishSpawned(job.id, { error: "Io result asString must return a string" });
+			} else {
+				finishSpawned(job.id, ok ? { value } : { error: String(value) });
+			}
+		});
+	} catch (error) {
+		finishSpawned(job.id, { error: error.message });
+	}
+}
+
 async function callLobby(method, args) {
 	try {
 		vm.lobby.__io_call_method = method;
-		vm.lobby.__io_call_args = args instanceof Map ? args : new Map(Object.entries(args));
+		vm.lobby.__io_call_args = toMap(args);
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
 		const value = vm.lobby.getSlot("__io_call_result");
@@ -71,6 +145,11 @@ parentPort.on("message", async (job) => {
 	const exitCode = vm.exitCode;
 	if (exitCode !== null) {
 		parentPort.postMessage({ id: job.id, skipped: true, exitCode });
+		return;
+	}
+
+	if (job.type === "spawn") {
+		spawnCall(job);
 		return;
 	}
 

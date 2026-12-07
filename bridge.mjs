@@ -11,11 +11,14 @@ export async function loadIo(wasmPath, options) {
 		options = wasmPath;
 		wasmPath = undefined;
 	}
-	const { workers = 2, maxQueue = 1000, ioFiles = [], timeSlice = 0, timeoutMs = 0 } = options ?? {};
+	const {
+		workers = 2, maxQueue = 1000, ioFiles = [], timeSlice = 0, timeoutMs = 0, concurrency = 1,
+	} = options ?? {};
 	if (currentPool) throw new Error("Io worker pool already initialized. Call closeIo() first.");
 	if (wasmPath !== undefined && typeof wasmPath !== "string") throw new TypeError("wasmPath must be a filesystem path");
 	if (!Number.isInteger(workers) || workers < 1) throw new RangeError("workers must be a positive integer");
 	if (!Number.isInteger(maxQueue) || maxQueue < 1) throw new RangeError("maxQueue must be a positive integer");
+	if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("concurrency must be a positive integer");
 	for (const [name, value] of Object.entries({ timeSlice, timeoutMs })) {
 		if (!Number.isFinite(value) || value < 0 || value > MAX_TIMER_MS) {
 			throw new RangeError(`${name} must be between 0 and ${MAX_TIMER_MS} milliseconds`);
@@ -24,16 +27,21 @@ export async function loadIo(wasmPath, options) {
 
 	const pool = {
 		workerData: { wasmPath, ioFiles, timeSlice },
+		// lanes[i] is the worker that currently serves lane i. A replacement keeps the lane,
+		// so a key always maps to the same lane.
+		lanes: new Array(workers).fill(null),
 		workers: new Set(),
 		terminations: new Set(),
 		queue: [],
+		busyKeys: new Set(),
 		maxQueue,
 		timeoutMs,
+		concurrency,
 		ready: false,
 	};
 	currentPool = pool;
 	try {
-		await Promise.all(Array.from({ length: workers }, () => spawnWorker(pool)));
+		await Promise.all(pool.lanes.map((_, lane) => spawnWorker(pool, lane)));
 		if (pool.closing) throw new Error("Io worker pool closed during initialization");
 		pool.ready = true;
 		drain(pool);
@@ -43,11 +51,12 @@ export async function loadIo(wasmPath, options) {
 	}
 }
 
-function spawnWorker(pool) {
+function spawnWorker(pool, lane) {
 	return new Promise((resolve, reject) => {
 		const worker = new Worker(WORKER_SCRIPT, { workerData: pool.workerData });
-		const slot = { worker, rejectInit: reject, ready: false, job: null };
+		const slot = { worker, lane, rejectInit: reject, ready: false, exclusive: false, jobs: new Map() };
 		pool.workers.add(slot);
+		pool.lanes[lane] = slot;
 		worker.on("message", (message) => {
 			if (slot.retired) return;
 			if (message.ready) {
@@ -57,25 +66,7 @@ function spawnWorker(pool) {
 				drain(pool);
 				return;
 			}
-			if (slot.job?.id !== message.id) return;
-			const { error, value, exitCode } = message;
-			if (message.skipped) {
-				const job = takeJob(slot);
-				const exitError = new Error(`Io VM exited with code ${exitCode} before running the job`);
-				if (!pool.closing && !job.expired && !job.retried) {
-					job.retried = true;
-					pool.queue.unshift(job);
-				} else {
-					job.reject(exitError);
-				}
-				recoverWorker(pool, slot, exitError);
-				drain(pool);
-				return;
-			}
-			finishJob(slot, error === undefined ? undefined : new Error(error), value);
-			if (exitCode !== null) {
-				recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
-			}
+			onJobMessage(pool, slot, message);
 			drain(pool);
 		});
 		worker.on("error", error => recoverWorker(pool, slot, error));
@@ -83,28 +74,53 @@ function spawnWorker(pool) {
 	});
 }
 
-function takeJob(slot) {
-	const job = slot.job;
-	if (job) {
-		slot.job = null;
-		clearTimeout(job.deadline);
-		clearTimeout(job.interruptDeadline);
+function onJobMessage(pool, slot, message) {
+	const { id, error, value, exitCode } = message;
+	if (message.exited) {
+		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
+		return;
 	}
-	return job;
+
+	const job = slot.jobs.get(id);
+	if (!job) return;
+	takeJob(pool, slot, job);
+	if (message.skipped) {
+		const exitError = new Error(`Io VM exited with code ${exitCode} before running the job`);
+		if (!pool.closing && !job.expired && !job.retried) {
+			job.retried = true;
+			pool.queue.unshift(job);
+		} else {
+			job.reject(exitError);
+		}
+		recoverWorker(pool, slot, exitError);
+		return;
+	}
+
+	if (error === undefined) job.resolve(value);
+	else job.reject(new Error(error));
+	if (exitCode !== null && exitCode !== undefined) {
+		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
+	}
 }
 
-function finishJob(slot, error, value) {
-	const job = takeJob(slot);
-	if (!job) return;
-	if (error) job.reject(error);
-	else job.resolve(value);
+/** Remove a job from its worker and release its capacity, key and timers. */
+function takeJob(pool, slot, job) {
+	if (!slot.jobs.delete(job.id)) return false;
+	if (job.exclusive) slot.exclusive = false;
+	if (job.key !== undefined) pool.busyKeys.delete(job.key);
+	clearTimeout(job.deadline);
+	clearTimeout(job.interruptDeadline);
+	return true;
 }
 
 function retireWorker(pool, slot, error) {
 	if (slot.retired) return;
 	slot.retired = true;
 	slot.rejectInit?.(error);
-	finishJob(slot, error);
+	for (const job of [...slot.jobs.values()]) {
+		takeJob(pool, slot, job);
+		job.reject(error);
+	}
 	pool.workers.delete(slot);
 
 	const termination = slot.worker.terminate();
@@ -120,18 +136,35 @@ function recoverWorker(pool, slot, error) {
 	const replace = slot.ready && pool.ready && !pool.closing;
 	retireWorker(pool, slot, error);
 	if (replace) {
-		spawnWorker(pool).catch((startupError) => {
-			if (pool.workers.size === 0) rejectQueuedJobs(pool, startupError);
-		});
+		spawnWorker(pool, slot.lane).catch(startupError => loseLane(pool, slot.lane, startupError));
 	}
 }
 
+/** A lane whose replacement failed can no longer serve its keys. */
+function loseLane(pool, lane, error) {
+	if (pool.closing) return;
+	pool.lanes[lane] = null;
+	const lost = error instanceof Error ? error : new Error(String(error));
+	for (let i = pool.queue.length - 1; i >= 0; i--) {
+		const job = pool.queue[i];
+		if (job.lane === lane || pool.workers.size === 0) {
+			pool.queue.splice(i, 1);
+			job.reject(lost);
+		}
+	}
+	drain(pool);
+}
+
 function onDeadline(pool, slot, job) {
-	if (slot.job !== job || pool.closing) return;
+	if (!slot.jobs.has(job.id) || pool.closing) return;
 	const error = new Error(`Io job timed out after ${pool.timeoutMs} ms`);
 	error.code = "ERR_IO_TIMEOUT";
 	job.expired = true;
 	job.reject(error);
+
+	// A concurrent call runs in a background coroutine, which the VM cannot interrupt.
+	// Only the caller's deadline applies: the call keeps its capacity until Io finishes it.
+	if (!job.exclusive) return;
 
 	// Keep the worker occupied until the eval settles or the worker is replaced.
 	try {
@@ -143,28 +176,86 @@ function onDeadline(pool, slot, job) {
 	}
 }
 
+function canAccept(pool, slot, job) {
+	if (!slot || !slot.ready || slot.retired || slot.exclusive) return false;
+	return job.exclusive ? slot.jobs.size === 0 : slot.jobs.size < pool.concurrency;
+}
+
+function slotsByLoad(pool) {
+	return [...pool.workers]
+		.filter(slot => slot.ready && !slot.retired)
+		.sort((a, b) => a.jobs.size - b.jobs.size || a.lane - b.lane);
+}
+
 function drain(pool) {
 	if (!pool.ready || pool.closing) return;
-	for (const slot of pool.workers) {
-		if (pool.queue.length === 0) break;
-		while (slot.ready && !slot.job && pool.queue.length) {
-			const job = pool.queue.shift();
-			slot.job = job;
-			try {
-				slot.worker.postMessage(job.payload);
-				if (pool.timeoutMs > 0) job.deadline = setTimeout(() => onDeadline(pool, slot, job), pool.timeoutMs);
-			} catch (error) {
-				finishJob(slot, error);
-			}
+	// A job that waits for capacity on a specific worker reserves it, so that later jobs
+	// cannot keep that worker busy forever. Exclusive jobs (ioEval, or every call when
+	// concurrency is 1) need an idle worker; keyed jobs need their lane's worker.
+	const reserved = new Set();
+	for (let i = 0; i < pool.queue.length;) {
+		const job = pool.queue[i];
+		if (job.key !== undefined && pool.busyKeys.has(job.key)) {
+			i++;
+			continue;
 		}
+		const candidates = job.lane === undefined ? slotsByLoad(pool) : [pool.lanes[job.lane]].filter(Boolean);
+		const target = candidates.find(slot => !reserved.has(slot) && canAccept(pool, slot, job));
+		if (target) {
+			pool.queue.splice(i, 1);
+			dispatch(pool, target, job);
+			continue;
+		}
+		if (job.exclusive || job.lane !== undefined) {
+			const wait = candidates.find(slot => !reserved.has(slot));
+			if (wait) reserved.add(wait);
+		}
+		i++;
 	}
 }
 
-function enqueue(payload) {
+function dispatch(pool, slot, job) {
+	slot.jobs.set(job.id, job);
+	if (job.exclusive) slot.exclusive = true;
+	if (job.key !== undefined) pool.busyKeys.add(job.key);
+	try {
+		slot.worker.postMessage(job.payload);
+		if (pool.timeoutMs > 0) job.deadline = setTimeout(() => onDeadline(pool, slot, job), pool.timeoutMs);
+	} catch (error) {
+		takeJob(pool, slot, job);
+		job.reject(error);
+	}
+}
+
+/** FNV-1a, so that a key maps to the same lane in every process. */
+function laneOf(key, lanes) {
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < key.length; i++) {
+		hash ^= key.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0) % lanes;
+}
+
+function readKey(options) {
+	if (options === undefined) return undefined;
+	if (options === null || typeof options !== "object") throw new TypeError("Io job options must be an object");
+	const { key } = options;
+	if (key === undefined) return undefined;
+	if (typeof key === "string") return key;
+	if (typeof key === "number" && Number.isFinite(key)) return String(key);
+	throw new TypeError("Io job key must be a string or a finite number");
+}
+
+function enqueue(payload, { key, exclusive }) {
 	const pool = currentPool;
 	if (!pool) return Promise.reject(new Error("Call loadIo() to initialize the Io worker pool."));
 	if (pool.closing || pool.workers.size === 0) {
 		return Promise.reject(new Error("Io worker pool is unavailable. Await closeIo() before calling loadIo() again."));
+	}
+	const lane = key === undefined ? undefined : laneOf(key, pool.lanes.length);
+	if (lane !== undefined && pool.lanes[lane] === null) {
+		return Promise.reject(new Error(`The Io worker for key ${JSON.stringify(key)} could not be restarted.`));
 	}
 	if (pool.queue.length >= pool.maxQueue) {
 		return Promise.reject(new Error(`Queue full (max ${pool.maxQueue})`));
@@ -172,7 +263,7 @@ function enqueue(payload) {
 
 	return new Promise((resolve, reject) => {
 		const id = ++nextJobId;
-		pool.queue.push({ id, payload: { id, ...payload }, resolve, reject });
+		pool.queue.push({ id, key, lane, exclusive, payload: { id, ...payload }, resolve, reject });
 		drain(pool);
 	});
 }
@@ -199,15 +290,30 @@ export async function closeIo() {
 }
 
 /** Call a Lobby method with one Map argument and return its result as text. */
-export function ioCall(method, args = {}) {
+export function ioCall(method, args = {}, options) {
 	if (typeof method !== "string") return Promise.reject(new TypeError("Io method must be a string"));
 	if (args === null || typeof args !== "object" || Array.isArray(args)) {
 		return Promise.reject(new TypeError("Io call args must be an object or Map"));
 	}
-	return enqueue({ type: "call", method, args });
+	let key;
+	try {
+		key = readKey(options);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	// With concurrency 1 a call runs as the worker's only eval, as before. Above 1 it runs
+	// in its own coroutine next to the worker's other calls.
+	const concurrent = (currentPool?.concurrency ?? 1) > 1;
+	return enqueue({ type: concurrent ? "spawn" : "call", method, args }, { key, exclusive: !concurrent });
 }
 
-/** Evaluate Io source on an available worker. */
-export function ioEval(code) {
-	return enqueue({ type: "eval", code });
+/** Evaluate Io source on an available worker. It never overlaps another job on that worker. */
+export function ioEval(code, options) {
+	let key;
+	try {
+		key = readKey(options);
+	} catch (error) {
+		return Promise.reject(error);
+	}
+	return enqueue({ type: "eval", code }, { key, exclusive: true });
 }
