@@ -132,3 +132,9 @@ Lobby crashAfterGate := method(args,
     jsfunction("process.exit(9)") call
 )
 Lobby multiline := method(args, "one\ntwo\n")
+Lobby methodCalls := 0
+Lobby returnMethod := method(args, method(Lobby methodCalls = Lobby methodCalls + 1; 42))
+Lobby printText := method(args, args at("text") print; "printed")
+Lobby outputBufferLength := method(args,
+    jsfunction("return globalThis[Symbol.for('@on-the-ground/io-nodejs/outputBufferLength')]()") call
+)

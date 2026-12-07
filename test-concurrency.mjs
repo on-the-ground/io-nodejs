@@ -232,3 +232,43 @@ test("options are validated", async (t) => {
 	await assert.rejects(ioCall("echo", {}, "key"), TypeError);
 	await assert.rejects(ioEval("1", { key: NaN }), TypeError);
 });
+
+test("a method returned by a call is converted to text, not run, in both modes", { timeout: 5000 }, async (t) => {
+	const results = [];
+	for (const concurrency of [1, 2]) {
+		await loadIo({ ioFiles: [fixture], workers: 1, concurrency });
+		try {
+			results.push(await ioCall("returnMethod"));
+			assert.deepEqual(await ioEval("Lobby methodCalls"), { status: 0, output: "0" });
+		} finally {
+			await closeIo();
+		}
+	}
+	assert.match(results[0], /method\(\n\s+Lobby methodCalls = Lobby methodCalls \+ 1/);
+	assert.equal(results[1], results[0]);
+});
+
+test("output from concurrent calls is printed and does not pile up in the VM", { timeout: 10000 }, async (t) => {
+	await start(t);
+	// Capture worker stdout, which the main thread writes to process.stdout.
+	const write = process.stdout.write;
+	let printed = 0;
+	process.stdout.write = (chunk, ...rest) => {
+		printed += String(chunk).split("").filter(c => c === "x").length;
+		return true;
+	};
+	t.after(() => { process.stdout.write = write; });
+
+	const text = "x".repeat(16 * 1024);
+	for (let i = 0; i < 64; i++) {
+		await Promise.all([ioCall("printText", { text }), ioCall("printText", { text })]);
+	}
+	const length = Number(await ioCall("outputBufferLength"));
+	assert.ok(length < 128 * 1024, `the VM still holds ${length} bytes of output`);
+
+	// Every character still reaches stdout.
+	const total = 128 * text.length;
+	for (let i = 0; i < 100 && printed < total; i++) await new Promise(r => setTimeout(r, 20));
+	process.stdout.write = write;
+	assert.equal(printed, total);
+});

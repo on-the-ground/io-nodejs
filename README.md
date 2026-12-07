@@ -111,7 +111,10 @@ replacement, which starts with fresh state.
 finish, and later jobs for that worker wait for it. Its `output` therefore never
 contains the output of a concurrent call, though output from detached coroutines
 can still appear. Concurrent calls print to worker stdout as they run, including
-output printed before a failure.
+output printed before a failure. The VM only clears its output buffer when an
+evaluation starts, so a worker that runs nothing but concurrent calls runs an
+empty evaluation once about 64 KiB of output has been printed. Jobs sent to it
+meanwhile wait for that evaluation to finish.
 
 ## API
 

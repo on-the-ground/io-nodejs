@@ -17,23 +17,28 @@ const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result"];
 const BRIDGE_SOURCE = `
 Lobby __io_bridge := Object clone do(
 	spawn := method(name, args, done,
-		coroDoLater(
-			r := nil
-			e := try(
-				if(Lobby hasLocalSlot(name) not, Exception raise("Unknown Lobby method: " .. name))
-				if((Lobby getSlot(name) type != "Block") or(Lobby getSlot(name) isActivatable not),
-					Exception raise("Unknown Lobby method: " .. name))
-				r = Lobby perform(name asSymbol, args)
-				r = if(r isNil, "", r asString)
-			)
-			if(e, done call(false, "Exception: " .. e error), done call(true, r))
-		)
+		coroDoLater(Lobby __io_bridge run(name, args, done))
 		nil
+	)
+	run := method(name, args, done,
+		r := nil
+		e := try(
+			if(Lobby hasLocalSlot(name) not, Exception raise("Unknown Lobby method: " .. name))
+			if((Lobby getSlot(name) type != "Block") or(Lobby getSlot(name) isActivatable not),
+				Exception raise("Unknown Lobby method: " .. name))
+			r = Lobby perform(name asSymbol, args)
+			// Read r with getSlot: sending a message to a method value would run it.
+			r = if(getSlot("r") isNil, "", getSlot("r") asString)
+		)
+		if(e, done call(false, "Exception: " .. e error), done call(true, r))
 	)
 )
 nil
 `;
 const EXIT_POLL_MS = 25;
+// The C output buffer is only cleared when an eval starts. Workers that only run
+// concurrent calls start no eval, so run an empty one once this much output has piled up.
+const OUTPUT_DRAIN_CHARS = 64 * 1024;
 
 async function compileWasm(path) {
 	const wasm = await WebAssembly.compile(await readFile(path));
@@ -65,8 +70,30 @@ try {
 	throw error;
 }
 
-vm.onOutput(writeOutput);
 let activeId;
+let outputSinceEval = 0;
+let draining;
+vm.onOutput((output) => {
+	writeOutput(output);
+	outputSinceEval += output.length;
+	if (outputSinceEval >= OUTPUT_DRAIN_CHARS && !draining && activeId === undefined) {
+		// Not from inside the listener: it runs while the VM delivers output.
+		draining = new Promise(setImmediate).then(drainOutput)
+			.catch(error => process.stderr.write(`Io output drain failed: ${error.message}\n`))
+			.finally(() => { draining = undefined; });
+	}
+});
+
+/** Run an empty eval to clear the output buffer. Its output, if any, is printed. */
+async function drainOutput() {
+	if (vm.exitCode !== null || activeId !== undefined) return;
+	outputSinceEval = 0;
+	const { output } = await vm.eval("nil");
+	if (output) writeOutput(output);
+}
+
+// Test hook: the length of the VM's C output buffer.
+globalThis[Symbol.for("@on-the-ground/io-nodejs/outputBufferLength")] = () => vm.wasm.exports.io_get_output_len();
 
 const setup = await vm.eval(BRIDGE_SOURCE);
 if (setup.status !== 0) throw new Error(`Failed to set up Io call bridge: ${setup.output.trim()}`);
@@ -142,6 +169,8 @@ parentPort.on("message", async (job) => {
 		return;
 	}
 
+	// Jobs never start while the output drain's eval runs.
+	if (draining) await draining;
 	const exitCode = vm.exitCode;
 	if (exitCode !== null) {
 		parentPort.postMessage({ id: job.id, skipped: true, exitCode });
@@ -154,6 +183,7 @@ parentPort.on("message", async (job) => {
 	}
 
 	activeId = job.id;
+	outputSinceEval = 0;
 	let response;
 	try {
 		if (job.type === "call") {
