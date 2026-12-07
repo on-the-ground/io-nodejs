@@ -9,22 +9,26 @@
 //
 // Usage (bootstrap, once):
 //   doFile("js-yielder.io")
-//   JSYielder @@start
+//   JSYielder start
 
 JSYielder := Object clone do(
     _running := false
-
     clone := method(self)
 
     start := method(
-        _running ifFalse(
-            self _running := true
-            loop(
-                _running ifFalse(break)
-                jsfunction("return new Promise(r => setTimeout(r, 100))") call await
-            )
-        )
+        _running ifTrue(return)
+        self _running := true
+        self _tick
+    )
+
+    _tick := method(
+        _running ifFalse(return)
+        JS setTimeout(block(
+            self _tick
+        ), 100)
     )
 
     stop := method(self _running := false)
 )
+
+

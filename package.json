@@ -1,6 +1,6 @@
 {
   "name": "@on-the-ground/io-nodejs",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "Node.js bridge for the Io language WASM runtime",
   "keywords": [
@@ -16,6 +16,9 @@
     "node": ">=18"
   },
   "files": [
+    "_bridge.mjs",
+    "_bridge.d.ts",
+    "bridge-worker.mjs",
     "bridge.mjs",
     "bridge.d.ts",
     "js-yielder.io",

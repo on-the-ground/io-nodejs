@@ -1,85 +1,82 @@
 /**
- * @on-the-ground/io-nodejs — Type declarations
- */
-
-/**
- * A JS Proxy over an Io object.
+ * @on-the-ground/io-nodejs — Worker pool API
  *
- * Property access sends the property name as a message to the Io object
- * and returns the deserialized result. The proxy is also callable, which
- * sends the "call" message.
- *
- * @example
- * await ioEval('Lobby greet := method(name, "Hello, " .. name)');
- * const result = io.lobby.greet("world"); // sends "greet" message
+ * Each worker runs an independent Io VM (WASM instance).
+ * All calls are serialized per-worker; concurrent calls queue and drain automatically.
  */
-export interface IoProxy {
-  /** Raw WASM handle — do not use directly. */
-  readonly __ioHandle: number;
-  /** Invoke the Io object as a callable (sends "call" message). */
-  (...args: unknown[]): unknown;
-  /** Send any message by property access. */
-  [prop: string]: unknown;
-}
 
 /** Result returned by {@link ioEval}. */
 export interface IoEvalResult {
-  /**
-   * Evaluation status.
-   * - `0`  — success
-   * - `1`  — uncaught Io exception
-   * - `-1` — input too long
-   */
+  /** `0` = success, `1` = uncaught Io exception, `-1` = input too long */
   status: number;
-  /**
-   * Captured stdout from the Io VM, including the REPL `==> value` line
-   * for the last expression of the evaluated code.
-   */
+  /** Captured stdout including the REPL `==> value` line for the last expression. */
   output: string;
 }
 
 /**
- * The `io` object is the primary entry point for communicating with the Io VM.
- */
-export declare const io: {
-  /**
-   * JS Proxy over the Io Lobby — the global namespace of the Io VM.
-   * Property access sends a message to Lobby and returns the result.
-   * @throws if the VM has not been loaded yet.
-   */
-  readonly lobby: IoProxy;
-
-  /**
-   * Low-level message send to an arbitrary Io object by handle.
-   * @param handle - An {@link IoProxy} or a raw integer handle.
-   * @param msg    - Message name to send.
-   * @param args   - Arguments serialized across the bridge.
-   */
-  send(handle: IoProxy | number, msg: string, ...args: unknown[]): unknown;
-};
-
-/**
- * Load and initialize the Io VM from a `.wasm` file path.
- * Must be called exactly once before using any other API.
+ * Initialize the worker pool. Must be called once before any other API.
  *
- * Runs `_initialize()` (WASI reactor bootstrap) then `io_init()`.
- *
- * @param wasmPath - Absolute or relative path to `io_browser.wasm`.
- */
-export declare function loadIo(wasmPath: string): Promise<void>;
-
-/**
- * Evaluate a string of Io code inside the VM.
- *
- * Always returns a Promise. When the Io VM suspends waiting for a JS Promise
- * (`FRAME_STATE_AWAIT_JS`, status=2), the returned Promise resolves only after
- * the entire async chain completes and `io_resume_eval()` finishes.
- *
- * @param code - Io source code to evaluate.
- * @returns Resolves with `{ status, output }` on completion.
+ * @param wasmPath  - Absolute or relative path to `io_browser.wasm`.
+ * @param options.workers   - Number of worker threads (default: `1`).
+ * @param options.maxQueue  - Max pending jobs before back-pressure rejection (default: `1000`).
+ * @param options.ioFiles   - Io source files evaluated at startup in each worker (e.g. `"js-yielder.io"`).
  *
  * @example
- * const { output } = await ioEval('"hello" .. " world"');
- * console.log(output); // ==> hello world
+ * // single worker — equivalent to direct bridge usage
+ * await loadIo('/path/to/io.wasm');
+ *
+ * // four workers, custom queue limit, preload JSYielder
+ * await loadIo('/path/to/io.wasm', {
+ *     workers: 4,
+ *     maxQueue: 500,
+ *     ioFiles: ['js-yielder.io'],
+ * });
+ */
+export declare function loadIo(
+  wasmPath: string,
+  options?: {
+    workers?: number;
+    maxQueue?: number;
+    ioFiles?: string[];
+  }
+): Promise<void>;
+
+/**
+ * Call an Io Lobby method with a single structured argument object.
+ *
+ * The call is dispatched to the next idle worker. If all workers are busy
+ * the job is queued and the returned Promise resolves when a worker picks it up.
+ *
+ * Rejects with `"Queue full (max N)"` if the pending job count reaches `maxQueue`.
+ *
+ * Both sides must follow the single-object args convention:
+ * ```ts
+ * // JS caller
+ * const result = await ioCall('placeOrder', { userId: 1, items: [] });
+ * ```
+ * ```io
+ * // Io implementer
+ * Lobby placeOrder := method(args,
+ *     userId := args get("userId")
+ *     ...
+ * )
+ * ```
+ *
+ * @param method - Lobby method name.
+ * @param args   - Plain JS object. Defaults to `{}`.
+ * @returns The last Io expression value with `"==> "` prefix stripped.
+ * @throws if the Io method raises an uncaught exception, or the queue is full.
+ */
+export declare function ioCall(
+  method: string,
+  args?: Record<string, unknown>
+): Promise<string>;
+
+/**
+ * Evaluate raw Io code on any available worker.
+ * Queues if all workers are busy; rejects if the queue is full.
+ *
+ * @param code - Io source code to evaluate.
+ * @returns Resolves with `{ status, output }`.
  */
 export declare function ioEval(code: string): Promise<IoEvalResult>;

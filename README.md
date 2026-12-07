@@ -4,8 +4,12 @@ Node.js bridge for the [Io language](https://iolanguage.org/) WASM runtime (`io_
 
 Io is a small, prototype-based language with first-class actors, coroutines, and
 heap-based execution frames. This package lets you embed the Io VM in a Node.js
-process and evaluate Io code, exchange values across the JS↔Io boundary, and
-drive Io's async actor model from Node.js.
+process and call Io domain logic from JS adapters — including Express routes,
+NestJS controllers, or any other Node.js framework.
+
+Each worker thread runs an independent WASM instance. Concurrent calls from
+multiple requests are queued and drained automatically, so the Node.js event loop
+is never starved.
 
 ## What you can build
 
@@ -26,8 +30,7 @@ Under the hood, `await` suspends the entire WASM instance (`status=2`) and
 returns control to the JS event loop. The execution state survives intact on the
 heap — no stack to unwind, no `async` to propagate upward. When the awaited
 Promise settles, Node.js calls `io_resume_eval()` and the Io world resumes
-exactly where it left off. From the Io code's perspective, `await` is just a
-message send like any other.
+exactly where it left off.
 
 ### Push Node.js infrastructure behind actor boundaries
 
@@ -59,18 +62,6 @@ run := method(
 )
 ```
 
-### Cooperative JS event loop yielding
-
-The entire Io world runs inside a single WASM instance. Load `js-yielder.io` at
-bootstrap to guarantee a JS event loop trip at least every 100 ms, keeping timers,
-I/O callbacks, and other Node.js machinery alive.
-
-```io
-doFile("js-yielder.io")   // define JSYielder
-JSYielder @@start         // background loop, fire-and-forget
-```
-
----
 
 ## Based on `io.js`
 
@@ -84,53 +75,15 @@ serialization protocol, IoProxy factory) that `io_browser.wasm` depends on.
 | | `io.js` (browser) | `io-nodejs-bridge` (this package) |
 |---|---|---|
 | **WASM loading** | `fetch` + `instantiateStreaming` | `fs.readFileSync` + `instantiate` |
-| **`loadIo` signature** | `loadIo()` — URL hardcoded | `loadIo(wasmPath)` — path as argument |
+| **`loadIo` signature** | `loadIo()` — URL hardcoded | `loadIo(wasmPath, options)` — path + worker pool config |
 | **`clock_time_get`** | `performance.now() * 1e6` (ms → ns) | `process.hrtime.bigint()` (native ns precision) |
 | **`ioEval` return** | `{status, output}` sync only; async wired manually into DOM | `Promise<{status, output}>` for both sync and async paths |
 | **Exports** | Browser globals (`window.io`, etc.) | ES Module named exports |
+| **Concurrency** | Single VM, no isolation | Worker thread pool — each worker owns a WASM instance |
 | **REPL / DOM** | Full REPL UI, keyboard history, `boot()` | Removed — pure VM bridge |
 | **`getHandle` null check** | `\|\|` (falsy coercion) | `??` (nullish only — `0` and `false` handled correctly) |
 
-#### WASM loading
-
-`io.js` targets the browser streaming API:
-
-```js
-// io.js
-const response = await fetch(IO_WASM_URL);
-const { instance } = await WebAssembly.instantiateStreaming(response, importObject);
-```
-
-This bridge uses the Node.js filesystem:
-
-```js
-// io-nodejs-bridge
-const bytes = readFileSync(wasmPath);
-const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1, js });
-```
-
-`loadIo` accepts a path, so the `.wasm` file can live anywhere on the filesystem.
-
-#### `clock_time_get` precision
-
-`io.js` derives nanoseconds from `performance.now()`, which has millisecond
-granularity in many browsers. This bridge uses `process.hrtime.bigint()`, which
-returns true nanosecond-precision monotonic time — important for Io's internal
-timer and scheduler.
-
-#### `ioEval` async handling
-
-`io.js` returns a plain `{status, output}` object from `ioEval` in all cases,
-and wires the async resume path (`pendingAsyncResolve`) directly into the DOM
-REPL callback. This bridge promotes `ioEval` to a proper async boundary:
-
-```js
-// always awaitable — works for both sync and AWAIT_JS (status=2) paths
-const { status, output } = await ioEval('someIoCode');
-```
-
-When Io hits `FRAME_STATE_AWAIT_JS` (status=2), `ioEval` returns a Promise that
-resolves once all chained JS Promises settle and `io_resume_eval` completes.
+---
 
 ## Installation
 
@@ -144,51 +97,245 @@ package — supply your own path when calling `loadIo`.
 ## Usage
 
 ```js
-import { loadIo, ioEval, io } from '@on-the-ground/io-nodejs';
+import { loadIo, ioCall, ioEval, closeIo } from '@on-the-ground/io-nodejs';
 
-// Load the Io VM (once per process)
-await loadIo('/path/to/io_browser.wasm');
+// Initialize the worker pool (once per process)
+await loadIo('/path/to/io_browser.wasm', {
+    workers: 4,          // one WASM instance per worker thread (default: 1)
+    ioFiles: ['js-yielder.io'], // Io files evaluated at startup in each worker
+});
 
-// Evaluate Io code — returns { status, output }
+// Call a Lobby method — dispatched to the next idle worker
+const result = await ioCall('placeOrder', { userId: 1, items: [] });
+
+// Evaluate raw Io code — also queued through the pool
 const { status, output } = await ioEval('"hello" .. " world"');
-console.log(output); // ==> hello world
+console.log(output); // hello world
 
-// Call Io methods from JS via the Lobby proxy
-await ioEval('Lobby greet := method(name, "Hello, " .. name)');
-const result = io.lobby.greet('world');
+await closeIo();
 ```
+
+### Using with Express
+
+```js
+import express from 'express';
+import { loadIo, ioCall, closeIo } from '@on-the-ground/io-nodejs';
+
+const app = express();
+app.use(express.json());
+
+await loadIo('/path/to/io.wasm', { workers: 4, ioFiles: ['js-yielder.io'] });
+
+app.post('/orders', async (req, res) => {
+    try {
+        const result = await ioCall('placeOrder', req.body);
+        res.json({ result });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+await closeIo();
+```
+
+Multiple concurrent requests each get a Promise immediately. Workers process
+them as they become available; the queue absorbs bursts up to `maxQueue`.
+
+---
 
 ## API
 
-### `loadIo(wasmPath: string): Promise<void>`
+### `loadIo(wasmPath, options?): Promise<void>`
 
-Loads and initializes the Io VM from a `.wasm` file path. Must be called once
-before any other API. Runs `_initialize()` (WASI reactor) then `io_init()`.
+Initializes the worker pool. Must be called once before any other API.
 
-### `ioEval(code: string): Promise<{ status: number, output: string }>`
-
-Evaluates a string of Io code. Returns a Promise that resolves with:
-
-- `status` — `0` = success, `1` = uncaught exception, `-1` = input too long
-- `output` — captured stdout, including the REPL `==> value` line for the last
-  expression
-
-Internally handles `FRAME_STATE_AWAIT_JS` (status=2): if Io suspends waiting for
-a JS Promise, `ioEval` returns a Promise that resolves once the Io session
-completes.
-
-### `io.lobby`
-
-A JS `Proxy` over the Io Lobby object. Property access sends a message to Io and
-returns the result deserialized to a JS value.
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `workers` | `number` | `1` | Worker threads to spawn. Each owns a WASM instance. |
+| `maxQueue` | `number` | `1000` | Max pending jobs. Excess calls reject immediately. |
+| `ioFiles` | `string[]` | `[]` | Io source files evaluated at startup in every worker. |
 
 ```js
-io.lobby.someMethod(arg1, arg2);
+// minimal
+await loadIo('/path/to/io.wasm');
+
+// production
+await loadIo('/path/to/io.wasm', {
+    workers: 4,
+    maxQueue: 500,
+    ioFiles: ['js-yielder.io', 'domain.io'],
+});
 ```
 
-### `io.send(handle, message, ...args)`
+### `ioCall(method, args?): Promise<string>`
 
-Low-level message send to an arbitrary Io object by handle.
+Calls a Lobby method with a single structured argument object. Dispatched to the
+next idle worker; queued if all workers are busy.
+
+Returns the last Io expression value with the `"==> "` prefix stripped.
+Throws if the Io method raises an uncaught exception, or if the queue is full.
+
+**Both sides must follow the single-object args convention:**
+
+```js
+// JS caller (adapter layer)
+const result = await ioCall('placeOrder', { userId: 1, items: [{ sku: 'A', qty: 2 }] });
+```
+
+```io
+// Io implementer (domain layer)
+Lobby placeOrder := method(args,
+    userId := args get("userId")
+    items  := args get("items")
+    ...
+)
+```
+
+Args are serialized through the bridge-buffer binary format, so nested objects,
+arrays, numbers, and strings all round-trip correctly.
+
+### `closeIo(): void`
+
+Terminates all worker threads and drains the pool. Call this during process
+shutdown to avoid keeping the Node.js process alive.
+
+```js
+process.on('SIGTERM', closeIo);
+
+// or in tests / scripts:
+test().catch(console.error).finally(closeIo);
+```
+
+Pending jobs still in the queue will reject. In-flight jobs may not complete.
+
+### `ioEval(code): Promise<{ status, output }>`
+
+Evaluates a string of Io code on any available worker. Queued if all workers are
+busy; rejects if the queue is full.
+
+- `status` — `0` = success, `1` = uncaught exception, `-1` = input too long
+- `output` — captured stdout; the leading `==> ` prefix and trailing newline are stripped automatically
+
+Handles `FRAME_STATE_AWAIT_JS` (status=2) transparently: if Io suspends waiting
+for a JS Promise, the returned Promise resolves only after the full async chain
+completes and `io_resume_eval` finishes.
+
+---
+
+## Concurrency model
+
+```
+loadIo({ workers: N })
+  → N Worker threads, each with an independent WASM instance
+
+ioCall() / ioEval()
+  → enqueue job, return Promise immediately
+  → idle worker picks job, processes it
+  → resolves Promise on completion
+
+back-pressure
+  → queue.length >= maxQueue → reject("Queue full")
+```
+
+Each WASM instance is single-threaded internally. Multiple workers provide
+parallelism across CPU cores. All workers load the same Io code, so any worker
+can serve any request — no routing or consistent hashing required as long as
+domain state is backed by external storage (the recommended pattern).
+
+---
+
+## Actor async contract
+
+The Io WASM runtime has two independent suspension mechanisms. Understanding
+how they interact is essential for writing correct actor methods that touch
+async JS work.
+
+### Mechanism 1 — Io coroutine scheduler (inside the VM)
+
+`@` sends a message asynchronously by creating a new coroutine **inside the
+WASM VM**. The JS side is not involved at all. The Io scheduler decides which
+coroutine runs next.
+
+```
+io_eval_input() running ──────────────────────────────────────
+  main coroutine:  (actor @method(args)) await   ← yields, waits for actor
+  actor coroutine: actor method(args) executing  ← scheduler switches here
+```
+
+### Mechanism 2 — `FRAME_STATE_AWAIT_JS` (whole-VM suspend)
+
+When Io `await`s a JS Promise, the **entire WASM instance pauses**:
+`io_eval_input()` returns `status=2`. Node.js holds control until the Promise
+settles, then calls `io_resume_eval()` to continue.
+
+```
+io_eval_input() → status=2  (WASM paused)
+Node.js: waiting for Promise...
+5 s later: io_resume_eval() → WASM resumes
+```
+
+### Why they must not be combined
+
+If an actor uses `await` **internally** on a JS Promise, both mechanisms
+activate at once:
+
+```
+io_eval_input() ─────────────────────────────────────────────────
+  main coroutine: (actor @sleep(ms)) await      ← [1] yields for actor
+    actor coroutine: jsfunction(...) call(ms) await  ← [2] FRAME_STATE_AWAIT_JS
+io_eval_input() → status=2
+```
+
+After 5 s, `io_resume_eval()` fires:
+
+```
+io_resume_eval() ────────────────────────────────────────────────
+  actor coroutine resumes → computes result → actor finishes
+  [3] scheduler must now switch back to main coroutine and continue it
+  ← io_resume_eval() cannot perform this second scheduler hop → status=1
+```
+
+`io_resume_eval()` resumes from exactly the point where `FRAME_STATE_AWAIT_JS`
+was triggered (inside the actor coroutine). After the actor finishes and the
+FutureProxy must propagate its result back to the suspended main coroutine, the
+VM throws — `status=1`, no output.
+
+### The rule
+
+> **Actor methods must not `await` a JS Promise directly.**
+> Return the Promise; let the caller's `await` trigger `FRAME_STATE_AWAIT_JS`
+> in the main coroutine.
+
+```io
+// WRONG — await inside the actor coroutine
+Actor sleep := method(ms,
+    jsfunction("return new Promise(r => setTimeout(r, arguments[0]))") call(ms) await
+    "done"
+)
+start := Date now
+(Actor @sleep(5000)) await println   // → status=1, no output
+```
+
+```io
+// CORRECT — actor returns the Promise; caller awaits
+Actor sleep := method(ms,
+    jsfunction("return new Promise(r => setTimeout(r, arguments[0]))") call(ms)
+    // ↑ Promise returned as-is — no await here
+)
+start := Date now
+(Actor @sleep(5000)) await           // ← FRAME_STATE_AWAIT_JS fires here,
+                                     //   in the main coroutine, as io_eval_input
+                                     //   can directly handle it
+start secondsSinceNow println        // → ~5.001
+```
+
+When an actor method's last expression is a JS Promise (or any object that wraps
+one), Io automatically chains the FutureProxy to wait for that Promise before
+resolving. The `await` in the caller triggers `FRAME_STATE_AWAIT_JS` at the
+correct level — the main coroutine — so `io_eval_input()` / `io_resume_eval()`
+can manage the full lifecycle without the extra scheduler hop.
+
+---
 
 ## Bridge serialization
 

@@ -9,7 +9,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { loadIo, ioEval } from "./bridge.mjs";
+import { loadIo, ioEval, closeIo } from "./bridge.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM = "/opt/io/browser/io_browser.wasm";
@@ -49,3 +49,5 @@ await test("JS Promise.reject → try/catch → extract e.error",               
 await test("[core] actor @ + JS Promise.reject → handled internally → error marker", "test_actorReject",        "ERR:Future rejected: actor failed");
 
 console.log("\nDone.");
+
+await closeIo();

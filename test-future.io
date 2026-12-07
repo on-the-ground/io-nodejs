@@ -9,6 +9,8 @@
 //   __slot
 
 // 1. Pure Io FutureProxy
+
+
 Lobby test_pureFutureProxy := method(
     obj := Object clone
     obj double := method(v, v * 2)
@@ -76,3 +78,26 @@ Lobby test_actorReject := method(
     f := FailActor @run
     f println
 )
+
+
+Lobby sleepFromJS := method(args,
+    ms := args at("ms")
+    self sleep(ms)
+)
+Lobby sleep := method(ms,
+    // JSYielder start
+
+    start := Date now
+
+    sleepDurationMs := 40
+    
+    loop(
+        wait(sleepDurationMs/1000)
+        elapsed := start secondsSinceNow
+        (elapsed >= ms/1000) ifTrue(break)
+    )
+    
+    // JSYielder stop
+    elapsed
+)
+
