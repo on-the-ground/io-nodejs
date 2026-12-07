@@ -99,10 +99,16 @@ created for that load.
 
 ### `ioCall(method, args = {}): Promise<string>`
 
-Calls a Lobby method with a single Io Map. Pass a JavaScript object or Map and
-read fields in Io with `args at("key")`. The result is the Io string
-representation of the final value, with `nil` represented as an empty string.
-An uncaught exception rejects the Promise. Printed output goes to worker stdout.
+Calls a method defined directly on Lobby with one Io Map argument. Pass a
+JavaScript object or Map and read fields in Io with `args at("key")`. Keep
+method names fixed in application code, or use an explicit allowlist when
+routing user input to methods.
+
+The result is the Io string representation of the final value, with `nil`
+represented as an empty string. On success, the evaluation's printed output
+goes to worker stdout. On failure, the caller receives the error and its Io
+backtrace through the rejected Promise. Output from detached coroutines can
+still reach worker stdout independently.
 
 ### `ioEval(code): Promise<{ status, output }>`
 
@@ -120,9 +126,12 @@ Terminates the workers and rejects all queued and in-flight jobs. A subsequent
 
 A timed-out caller receives an error with code `ERR_IO_TIMEOUT`. The pool
 interrupts the foreground evaluation and holds the worker slot until it
-settles. If the worker cannot receive the interrupt or the evaluation does not
-settle promptly, the pool replaces the worker. A replacement starts with fresh
-state and reloads its `ioFiles`.
+settles. If the worker cannot receive the interrupt or the evaluation has not
+settled after `max(250 ms, 2 × timeSlice)` (capped at Node's timer limit), the pool
+replaces the worker. A replacement starts with fresh state and reloads its
+`ioFiles`. If a replacement fails to start, the remaining workers continue
+serving jobs. To recreate the full pool, await `closeIo()` before calling
+`loadIo()` again.
 
 A foreground interrupt leaves detached Io coroutines running on a reused VM.
 Those coroutines can still perform effects or mutate the worker's state.
@@ -135,7 +144,13 @@ When the entire VM must be discarded, call `closeIo()` and await a fresh
   the upstream scheduler ABI.
 - Remove the old yielding helper from `ioFiles`. Use `timeSlice` for responsiveness
   during CPU-bound evaluations.
+- Define callable methods directly on Lobby. Await JS Promises inside those
+  methods before returning their values to `ioCall`. A returned Future is
+  rendered as text by the bridge.
 - Return data from the Lobby method used by `ioCall`. Use `println` for diagnostics.
+  An uncaught exception after an `await` rejects the call.
+- Await `closeIo()` before restarting the pool. Outstanding jobs reject when it
+  closes.
 
 ## Tests
 

@@ -3,6 +3,9 @@ import { parentPort, workerData } from "node:worker_threads";
 import { Io } from "@iolanguage/io";
 
 const CALL_SOURCE = `
+if(Lobby hasLocalSlot(Lobby __io_call_method) not, Exception raise("Unknown Lobby method: " .. Lobby __io_call_method))
+if((Lobby getSlot(Lobby __io_call_method) type != "Block") or(Lobby getSlot(Lobby __io_call_method) isActivatable not),
+	Exception raise("Unknown Lobby method: " .. Lobby __io_call_method))
 Lobby setSlot("__io_call_result", Lobby perform(Lobby __io_call_method asSymbol, Lobby __io_call_args))
 Lobby setSlot("__io_call_result", if(Lobby getSlot("__io_call_result") isNil, "", Lobby getSlot("__io_call_result") asString))
 nil
@@ -46,10 +49,11 @@ async function callLobby(method, args) {
 	try {
 		vm.lobby.__io_call_method = method;
 		vm.lobby.__io_call_args = args instanceof Map ? args : new Map(Object.entries(args));
-		const result = await vm.eval(CALL_SOURCE, { onOutput: writeOutput });
+		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
 		const value = vm.lobby.getSlot("__io_call_result");
 		if (typeof value !== "string") throw new TypeError("Io result asString must return a string");
+		if (result.output) writeOutput(result.output);
 		return value;
 	} finally {
 		if (vm.exitCode === null) {
@@ -61,6 +65,12 @@ async function callLobby(method, args) {
 parentPort.on("message", async (job) => {
 	if (job.type === "interrupt") {
 		if (activeId === job.id) vm.interrupt();
+		return;
+	}
+
+	const exitCode = vm.exitCode;
+	if (exitCode !== null) {
+		parentPort.postMessage({ id: job.id, skipped: true, exitCode });
 		return;
 	}
 

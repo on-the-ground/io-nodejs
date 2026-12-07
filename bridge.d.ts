@@ -29,9 +29,10 @@ export declare function loadIo(options?: LoadIoOptions): Promise<void>;
 export declare function loadIo(wasmPath: string | undefined, options?: LoadIoOptions): Promise<void>;
 
 /**
- * Send one Map argument to a Lobby method. The result is the return value's Io
- * string representation. Nil returns an empty string. Printed output is routed
- * separately to the worker's stdout. An Io exception rejects the promise.
+ * Call a method defined on Lobby with one Map argument. The result is the
+ * return value's Io string representation. Nil returns an empty string.
+ * Output from successful calls goes to worker stdout. An Io exception
+ * rejects the promise with diagnostic details.
  */
 export declare function ioCall(
   method: string,

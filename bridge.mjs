@@ -59,6 +59,19 @@ function spawnWorker(pool) {
 			}
 			if (slot.job?.id !== message.id) return;
 			const { error, value, exitCode } = message;
+			if (message.skipped) {
+				const job = takeJob(slot);
+				const exitError = new Error(`Io VM exited with code ${exitCode} before running the job`);
+				if (!pool.closing && !job.expired && !job.retried) {
+					job.retried = true;
+					pool.queue.unshift(job);
+				} else {
+					job.reject(exitError);
+				}
+				recoverWorker(pool, slot, exitError);
+				drain(pool);
+				return;
+			}
 			finishJob(slot, error === undefined ? undefined : new Error(error), value);
 			if (exitCode !== null) {
 				recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
@@ -70,12 +83,19 @@ function spawnWorker(pool) {
 	});
 }
 
-function finishJob(slot, error, value) {
+function takeJob(slot) {
 	const job = slot.job;
+	if (job) {
+		slot.job = null;
+		clearTimeout(job.deadline);
+		clearTimeout(job.interruptDeadline);
+	}
+	return job;
+}
+
+function finishJob(slot, error, value) {
+	const job = takeJob(slot);
 	if (!job) return;
-	slot.job = null;
-	clearTimeout(job.deadline);
-	clearTimeout(job.interruptDeadline);
 	if (error) job.reject(error);
 	else job.resolve(value);
 }
@@ -110,6 +130,7 @@ function onDeadline(pool, slot, job) {
 	if (slot.job !== job || pool.closing) return;
 	const error = new Error(`Io job timed out after ${pool.timeoutMs} ms`);
 	error.code = "ERR_IO_TIMEOUT";
+	job.expired = true;
 	job.reject(error);
 
 	// Keep the worker occupied until the eval settles or the worker is replaced.
@@ -141,8 +162,9 @@ function drain(pool) {
 
 function enqueue(payload) {
 	const pool = currentPool;
-	if (!pool || pool.closing || pool.workers.size === 0) {
-		return Promise.reject(new Error("Io worker pool is unavailable. Call loadIo() to initialize it."));
+	if (!pool) return Promise.reject(new Error("Call loadIo() to initialize the Io worker pool."));
+	if (pool.closing || pool.workers.size === 0) {
+		return Promise.reject(new Error("Io worker pool is unavailable. Await closeIo() before calling loadIo() again."));
 	}
 	if (pool.queue.length >= pool.maxQueue) {
 		return Promise.reject(new Error(`Queue full (max ${pool.maxQueue})`));
@@ -179,6 +201,9 @@ export async function closeIo() {
 /** Call a Lobby method with one Map argument and return its result as text. */
 export function ioCall(method, args = {}) {
 	if (typeof method !== "string") return Promise.reject(new TypeError("Io method must be a string"));
+	if (args === null || typeof args !== "object" || Array.isArray(args)) {
+		return Promise.reject(new TypeError("Io call args must be an object or Map"));
+	}
 	return enqueue({ type: "call", method, args });
 }
 

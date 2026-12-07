@@ -66,6 +66,20 @@ Lobby awaitNext := method(args,
 
 Lobby logAndReturn := method(args, "own log" println; args at("value"))
 Lobby returnNil := method(args, nil)
+Lobby plainValue := 5
+Lobby failWithDiagnostic := method(args,
+    "before failure" println
+    Exception raise("fixture validation detail")
+)
+Lobby exitDetached := method(args,
+    channel := args at("channel")
+    coroDoLater(
+        Lobby hostGate(channel, "exit") await
+        Lobby hostNotify(channel, "detached exiting")
+        System exit(3)
+    )
+    "first result"
+)
 Lobby serializedArgs := method(args,
     v := jsfunction("return { then(resolve) { resolve(42) } }") call await
     (args at("items") size) .. "|" .. args at("metadata") get("label") .. "|" .. v asString

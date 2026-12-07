@@ -26,8 +26,8 @@
   "types": "./bridge.d.ts",
   "exports": {
     ".": {
-      "import": "./bridge.mjs",
-      "types": "./bridge.d.ts"
+      "types": "./bridge.d.ts",
+      "import": "./bridge.mjs"
     }
   },
   "scripts": {

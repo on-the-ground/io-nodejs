@@ -80,6 +80,33 @@ test("ioCall returns text independently of its stdout and detached stdout", { ti
 	assert.equal(await next, "7");
 });
 
+test("failed ioCall sends exception details only to its caller", { timeout: 5000 }, async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "io-output-test-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const entry = join(dir, "output.mjs");
+	await writeFile(entry, `
+        import assert from "node:assert/strict";
+        import { loadIo, ioCall, closeIo } from ${JSON.stringify(new URL("./bridge.mjs", import.meta.url).href)};
+        await loadIo({workers: 1, ioFiles: [${JSON.stringify(fixture)}]});
+        try {
+            await assert.rejects(ioCall("failWithDiagnostic"), /fixture validation detail/);
+            assert.equal(await ioCall("logAndReturn", {value: "value"}), "value");
+        } finally { await closeIo(); }
+    `);
+	const { stdout, stderr } = await runChild(process.execPath, [entry], { timeout: 3000 });
+	assert.equal(stdout, "own log\n");
+	assert.equal(stderr, "");
+});
+
+test("ioCall rejects inherited methods and non-method slots without damaging the worker", { timeout: 5000 }, async (t) => {
+	await start(t);
+	await assert.rejects(ioCall("type"), /Unknown Lobby method: type/);
+	await assert.rejects(ioCall("removeAllSlots"), /Unknown Lobby method: removeAllSlots/);
+	await assert.rejects(ioCall("plainValue"), /Unknown Lobby method: plainValue/);
+	await assert.rejects(ioCall("returnNil", null), /args must be an object or Map/);
+	assert.equal(await ioCall("returnNil"), "");
+});
+
 test("structured args and JS thenables cross the bridge", { timeout: 5000 }, async (t) => {
 	await start(t);
 	assert.equal(await ioCall("serializedArgs", new Map([
@@ -112,6 +139,13 @@ test("a foreground timeout leaves detached work alive in the reused VM", { timeo
 	assert.deepEqual(await ioEval("Lobby detachedCount"), { status: 0, output: "1" });
 });
 
+test("time-sliced CPU work is interrupted and the same worker is reused", { timeout: 5000 }, async (t) => {
+	await start(t, { timeoutMs: 200, timeSlice: 10 });
+	await ioEval("Lobby retained := 42");
+	await assert.rejects(ioCall("spin"), { code: "ERR_IO_TIMEOUT" });
+	assert.deepEqual(await ioEval("Lobby retained"), { status: 0, output: "42" });
+});
+
 test("a worker that cannot receive an interrupt is replaced after a timeout", { timeout: 5000 }, async (t) => {
 	await start(t, { timeoutMs: 200 });
 	await ioEval("Lobby previousWorker := 42");
@@ -124,6 +158,16 @@ test("an Io VM exit rejects the call and replaces the worker", { timeout: 5000 }
 	await start(t);
 	await ioEval("Lobby exitVm := method(args, System exit(7))");
 	await assert.rejects(ioCall("exitVm"), /exit/i);
+	assert.equal(await ioCall("returnNil"), "");
+});
+
+test("a job received by an already exited VM runs on a replacement worker", { timeout: 5000 }, async (t) => {
+	await start(t);
+	const host = hostChannel(t);
+	assert.equal(await ioCall("exitDetached", { channel: host.name }), "first result");
+	await host.wait("waiting exit");
+	host.release("exit");
+	await host.wait("detached exiting");
 	assert.equal(await ioCall("returnNil"), "");
 });
 
@@ -159,9 +203,11 @@ test("failed multi-worker loads release their workers", { timeout: 12000 }, asyn
 	// Valid WASM module without the scheduler exports.
 	await writeFile(legacyWasm, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
 	const workerFixture = join(dir, "fail-worker.io");
+	const marker = JSON.stringify(join(dir, "first-worker"));
+	const claimMarker = JSON.stringify(`return import("node:fs/promises").then(fs => fs.writeFile(${marker}, "", {flag: "wx"}))`);
 	await writeFile(workerFixture, `
-        jsfunction("globalThis.isSelectedWorker = false; return import('node:worker_threads').then(m => { globalThis.isSelectedWorker = m.threadId === 1 })") call await
-        if(JS isSelectedWorker, Exception raise("fixture worker failed"))
+        e := try(jsfunction(${claimMarker}) call await)
+        if(e, Exception raise("fixture worker failed"))
     `);
 	const script = `
         import assert from "node:assert/strict";
