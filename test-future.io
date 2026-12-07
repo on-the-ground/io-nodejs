@@ -1,7 +1,6 @@
 // test-future.io -- Lobby test methods called by name from test-future.mjs
 //
 // Each method returns its result as the last expression.
-// println output is cleared by do_resume_eval; only "==> value" survives.
 //
 // try/catch pattern:
 //   e := try(code)
@@ -85,19 +84,7 @@ Lobby sleepFromJS := method(args,
     self sleep(ms)
 )
 Lobby sleep := method(ms,
-    // JSYielder start
-
     start := Date now
-
-    sleepDurationMs := 40
-    
-    loop(
-        wait(sleepDurationMs/1000)
-        elapsed := start secondsSinceNow
-        (elapsed >= ms/1000) ifTrue(break)
-    )
-    
-    // JSYielder stop
-    elapsed
+    wait(ms / 1000)
+    start secondsSinceNow
 )
-

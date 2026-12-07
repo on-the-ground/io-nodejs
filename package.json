@@ -16,12 +16,9 @@
     "node": ">=18"
   },
   "files": [
-    "_bridge.mjs",
-    "_bridge.d.ts",
     "bridge-worker.mjs",
     "bridge.mjs",
     "bridge.d.ts",
-    "js-yielder.io",
     "README.md",
     "LICENSE"
   ],
@@ -29,12 +26,12 @@
   "types": "./bridge.d.ts",
   "exports": {
     ".": {
-      "import": "./bridge.mjs",
-      "types": "./bridge.d.ts"
+      "types": "./bridge.d.ts",
+      "import": "./bridge.mjs"
     }
   },
   "scripts": {
-    "test": "node test-future.mjs",
+    "test": "node --test test-future.mjs test-asyncCall.mjs",
     "prepublishOnly": "npm test"
   },
   "repository": {
@@ -43,5 +40,8 @@
   },
   "bugs": {
     "url": "https://github.com/on-the-ground/io-nodejs/issues"
+  },
+  "dependencies": {
+    "@iolanguage/io": "2026.12.7"
   }
 }
