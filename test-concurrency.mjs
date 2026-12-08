@@ -285,6 +285,32 @@ test("an error that cannot be sent back rejects the call with a short diagnostic
 	assert.equal(await ioCall("echo", { value: "after" }), "after");
 });
 
+test("a failed call carries its Io backtrace in both modes", { timeout: 5000 }, async () => {
+	const messages = {};
+	for (const concurrency of [1, 2]) {
+		await loadIo({ ioFiles: [fixture], workers: 1, concurrency });
+		try {
+			for (const method of ["failNested", "failAfterAwait"]) {
+				const error = await ioCall(method).then(() => assert.fail("expected a rejection"), e => e);
+				(messages[method] ??= []).push(error.message);
+			}
+		} finally {
+			await closeIo();
+		}
+	}
+	for (const [method, [serial, concurrent]] of Object.entries(messages)) {
+		for (const message of [serial, concurrent]) {
+			const lines = message.split("\n").map(line => line.trim());
+			assert.match(lines[0], /^Exception: (nested failure|failure after await)$/);
+			assert.equal(lines[1], "---------");
+			assert.match(lines[2], new RegExp(`^Object ${method}\\s`));
+			assert.doesNotMatch(message, /__io_bridge|__io_call/);
+		}
+		const shape = message => message.split("\n").map(line => line.trim().split(/\s+/).slice(0, 2).join(" "));
+		assert.deepEqual(shape(concurrent), shape(serial));
+	}
+});
+
 test("options are validated", async (t) => {
 	await assert.rejects(loadIo({ concurrency: 0 }), RangeError);
 	await start(t);

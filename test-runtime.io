@@ -143,3 +143,9 @@ Lobby failBig := method(args, Exception raise("x" repeated(128 * 1024)))
 Lobby failNil := method(args, Exception raise(nil))
 // The comparator runs inside C qsort, where a time slice cannot return to JS.
 Lobby sortForever := method(args, list(2, 1) sortBy(block(a, b, loop(nil); a < b)))
+Lobby failNested := method(args, failNestedInner(args))
+Lobby failNestedInner := method(args, Exception raise("nested failure"))
+Lobby failAfterAwait := method(args,
+    jsfunction("return Promise.resolve(1)") call await
+    Exception raise("failure after await")
+)

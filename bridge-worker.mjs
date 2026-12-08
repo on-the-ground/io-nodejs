@@ -31,8 +31,11 @@ Lobby __io_bridge := Object clone do(
 			r = if(getSlot("r") isNil, "", getSlot("r") asString)
 		)
 		if(e isNil, return report(done, true, r))
+		// The same text a failed eval prints: the error and its Io backtrace.
 		m := nil
-		if(try(m = "Exception: " .. e error asString), m = "Exception: " .. e type)
+		try(m = e coroutine backTraceString)
+		if(m isNil or(m type != "Sequence") or(m isEmpty),
+			if(try(m = "Exception: " .. e error asString), m = "Exception: " .. e type))
 		report(done, false, m)
 	)
 	// Settle the call even when its value cannot be sent to JS, for example because it
@@ -155,7 +158,7 @@ function spawnCall(job) {
 			if (ok && typeof value !== "string") {
 				finishSpawned(job.id, { error: "Io result asString must return a string" });
 			} else {
-				finishSpawned(job.id, ok ? { value } : { error: String(value) });
+				finishSpawned(job.id, ok ? { value } : { error: String(value).trim() });
 			}
 		});
 	} catch (error) {
