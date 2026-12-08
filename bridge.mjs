@@ -131,8 +131,9 @@ async function startPool(pool) {
 
 /**
  * Output that Io printed outside an eval goes to the pool's listeners, or to stdout.
- * A listener that throws does not keep the others from hearing the output, and does
- * not reach the worker's message handler: it is reported as a process warning.
+ * A listener that throws, or returns a Promise that rejects, does not keep the others
+ * from hearing the output and does not reach the worker's message handler: it is
+ * reported as a process warning. Listeners are not awaited.
  */
 function emitOutput(pool, text) {
 	if (pool.outputListeners.size === 0) {
@@ -141,19 +142,40 @@ function emitOutput(pool, text) {
 	}
 	for (const { listener } of [...pool.outputListeners]) {
 		try {
-			listener(text);
+			const result = listener(text);
+			if (result !== null && (typeof result === "object" || typeof result === "function")) {
+				// Promise.resolve also turns a thenable whose `then` throws into a rejection.
+				Promise.resolve(result).catch(reportListenerError);
+			}
 		} catch (error) {
 			reportListenerError(error);
 		}
 	}
 }
 
+/** Describe any thrown value without throwing: it can be null-prototype, a Proxy, or have a throwing getter. */
+function describeThrown(value) {
+	try {
+		if (value instanceof Error) return String(value.message);
+	} catch {}
+	try {
+		return String(value);
+	} catch {}
+	try {
+		return Object.prototype.toString.call(value);
+	} catch {}
+	return "a value that cannot be described";
+}
+
 function reportListenerError(error) {
-	const reason = error instanceof Error ? error.message : String(error);
-	const warning = new Error(`An Io output listener threw: ${reason}`, { cause: error });
-	warning.name = "IoOutputListenerWarning";
-	warning.code = "ERR_IO_OUTPUT_LISTENER";
-	process.emitWarning(warning);
+	try {
+		const warning = new Error(`An Io output listener threw: ${describeThrown(error)}`, { cause: error });
+		warning.name = "IoOutputListenerWarning";
+		warning.code = "ERR_IO_OUTPUT_LISTENER";
+		process.emitWarning(warning);
+	} catch {
+		// Reporting must never take down the pool.
+	}
 }
 
 function spawnWorker(pool, lane) {

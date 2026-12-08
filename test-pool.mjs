@@ -144,17 +144,24 @@ test("a listener that throws leaves other listeners, calls and pools working", {
 		workers: 1, ioFiles: [await ioFile(t, 'Lobby say := method(args, args at("text") println; "said")')],
 	});
 	const other = await load(t, { workers: 1 });
+	const nullObject = Object.create(null);
 	pool.onOutput(() => { throw new Error("listener failed"); });
+	pool.onOutput(async () => { throw new Error("async listener failed"); });
+	pool.onOutput(() => { throw nullObject; });
+	pool.onOutput(() => ({ get then() { throw new Error("then getter failed"); } }));
 	const heard = [];
 	pool.onOutput(text => heard.push(text));
 
 	assert.equal(await pool.call("say", { text: "from a call" }), "said");
 	await pool.eval('coroDoLater(wait(0.02); "from a timer" println)');
-	await until(() => heard.length === 2 && warnings.length === 2);
+	await until(() => heard.length === 2 && warnings.length === 8);
 	assert.deepEqual(heard, ["from a call\n", "from a timer\n"]);
-	assert.equal(warnings[0].name, "IoOutputListenerWarning");
-	assert.match(warnings[0].message, /listener failed/);
-	assert.equal(warnings[0].cause.message, "listener failed");
+	for (const warning of warnings) assert.equal(warning.name, "IoOutputListenerWarning");
+	const reasons = warnings.map(warning => warning.message);
+	for (const reason of ["listener failed", "async listener failed", "[object Object]", "then getter failed"]) {
+		assert.equal(reasons.filter(message => message === `An Io output listener threw: ${reason}`).length, 2, reason);
+	}
+	assert.ok(warnings.some(warning => warning.cause === nullObject));
 
 	assert.equal(await pool.call("say", { text: "again" }), "said");
 	assert.deepEqual(await other.eval("1 + 1"), { status: 0, output: "2" });
@@ -197,4 +204,23 @@ test("loadIo(path, options) reads options through getters", { timeout: 10000 }, 
 	await loadIo(require.resolve("@iolanguage/io/io_browser.wasm"), new Options());
 	t.after(closeIo);
 	assert.equal(await ioCall("who"), "getter");
+});
+
+test("a failed call's full error text reaches the caller in every mode", { timeout: 10000 }, async (t) => {
+	const file = await ioFile(t, 'Lobby failLong := method(args, "before failure" println; Exception raise("x" repeated(24000)))');
+	const long = /^Exception: x{24000}\n/;
+	for (const concurrency of [1, 2]) {
+		const pool = await load(t, { workers: 1, concurrency, ioFiles: [file] });
+		let heard = "";
+		pool.onOutput(text => { heard += text; });
+		await assert.rejects(pool.call("failLong"), error => long.test(error.message), `concurrency ${concurrency}`);
+		assert.equal(heard, "before failure\n");
+	}
+
+	await loadIo({ workers: 1, ioFiles: [file] });
+	t.after(closeIo);
+	const stdout = captureStdout(t);
+	await assert.rejects(ioCall("failLong"), error => /^before failure\n\n {2}Exception: x{24000}\n/.test(error.message));
+	stdout.restore();
+	assert.equal(stdout.text, "");
 });

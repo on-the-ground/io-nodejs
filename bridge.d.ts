@@ -75,7 +75,9 @@ export declare class IoPool {
    * Call a method defined on Lobby with one Map argument. The result is the
    * return value's Io string representation. Nil returns an empty string.
    * What the call prints goes to `onOutput` before the call settles, also when it
-   * fails. An Io exception rejects the promise with only the error and its Io backtrace.
+   * fails. An Io exception rejects the promise with only the error and its Io
+   * backtrace: in full with `concurrency: 1`; above 1, an error that does not fit the
+   * 64 KiB bridge buffer is cut to 1024 characters with a note giving its size.
    *
    * The method name and args, and the result, each cross a 64 KiB JS bridge buffer.
    * Larger values reject with a RangeError whose code is ERR_IO_ARGS_TOO_LARGE or
@@ -90,12 +92,13 @@ export declare class IoPool {
   /**
    * Receive output that Io prints outside `eval`: from calls, timers, detached
    * coroutines and actors, on any worker of this pool. While any listener is
-   * subscribed, that output goes to the listeners instead of process.stdout. A
-   * listener that throws does not stop the others or the pool: its error is reported
-   * with process.emitWarning as an IoOutputListenerWarning (code ERR_IO_OUTPUT_LISTENER,
-   * the error as `cause`). Returns a function that unsubscribes.
+   * subscribed, that output goes to the listeners instead of process.stdout.
+   * Listeners are not awaited. One that throws, or returns a Promise that rejects,
+   * does not stop the others or the pool: the thrown value is reported with
+   * process.emitWarning as an IoOutputListenerWarning (code ERR_IO_OUTPUT_LISTENER,
+   * the value as `cause`). Returns a function that unsubscribes.
    */
-  onOutput(listener: (text: string) => void): () => void;
+  onOutput(listener: (text: string) => unknown): () => void;
 
   /** Stop the workers and reject all queued and in-flight jobs. Safe to call repeatedly. */
   dispose(): Promise<void>;

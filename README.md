@@ -183,7 +183,9 @@ The result is the Io string representation of the final value, with `nil`
 represented as an empty string. What the call prints goes to
 [`onOutput`](#onoutputlistener---void) before the call settles, whether it
 succeeds or fails, with any `concurrency`. On failure, the rejected Promise
-carries only the Io exception and its backtrace (cut at 16000 characters).
+carries only the Io exception and its backtrace, in full with `concurrency: 1`.
+Above 1 the error crosses the 64 KiB JS bridge buffer; one that does not fit
+is cut to its first 1024 characters, followed by a note giving its size.
 
 The method name and args are copied into the VM through a 64 KiB JS bridge
 buffer, and so is the result. If they do not fit, the call rejects with a
@@ -208,10 +210,11 @@ with none, it is written to `process.stdout`. Returns a function that
 unsubscribes. Output that JS code in a worker writes itself (`console.log`)
 does not pass through here.
 
-A listener that throws does not stop the other listeners, the call, or the
-pool. Its error is reported with `process.emitWarning` as an
-`IoOutputListenerWarning` with code `ERR_IO_OUTPUT_LISTENER`, and the original
-error as its `cause`.
+Listeners are called in order and are not awaited. A listener that throws, or
+returns a Promise that rejects, does not stop the other listeners, the call, or
+the pool. Its error, whatever value was thrown, is reported with
+`process.emitWarning` as an `IoOutputListenerWarning` with code
+`ERR_IO_OUTPUT_LISTENER`, and the thrown value as its `cause`.
 
 ```js
 const unsubscribe = io.onOutput(text => logger.info(text.trimEnd()));
@@ -231,7 +234,8 @@ drive one default pool, which can run next to `IoPool` instances:
 `ioCall` and `ioEval` submit to it, and `closeIo()` disposes it so that
 `loadIo` can load it again. Its output always goes to `process.stdout`. As in
 1.1, when a call fails with `concurrency: 1`, what it printed is put in the
-error message instead of on `process.stdout`.
+error message instead of on `process.stdout`, and the message is the same text
+1.1 gave.
 
 ### Deadlines
 

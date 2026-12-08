@@ -3,7 +3,8 @@ import { parentPort, workerData } from "node:worker_threads";
 import { Io } from "@iolanguage/io";
 
 const CALL_SOURCE = await readFile(new URL("./io/call.io", import.meta.url), "utf8");
-const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes", "__io_call_error"];
+const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes",
+	"__io_call_error", "__io_call_failed", "__io_call_failure"];
 
 const EXIT_POLL_MS = 25;
 // The C output buffer is only cleared when an eval starts. Workers that only run
@@ -71,6 +72,8 @@ globalThis[Symbol.for("@on-the-ground/io-nodejs/outputBufferLength")] = () => vm
 // Same method check and result conversion as CALL_SOURCE. Not a Block, so ioCall cannot reach it.
 const setup = await vm.eval(await readFile(new URL("./io/bridge.io", import.meta.url), "utf8"));
 if (setup.status !== 0) throw new Error(`Failed to set up Io call bridge: ${setup.output.trim()}`);
+// The default pool keeps 1.1's failed serial calls: the printed output is part of the error.
+if (failedOutputInError) vm.lobby.__io_call_rethrow = true;
 const bridge = vm.lobby.__io_bridge();
 const spawned = new Set();
 let exitPoll;
@@ -153,11 +156,10 @@ async function callLobby(method, args) {
 		});
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
-		const failure = vm.lobby.getSlot("__io_call_error");
-		if (failure !== null && failure !== undefined) {
-			const message = typeof failure === "string" ? failure : "Exception: Io call failed and its error could not be sent to JS";
-			// 1.1 put what a failed call printed into its error. The default pool keeps that.
-			if (failedOutputInError) throw new Error((result.output + message).trim());
+		if (vm.lobby.getSlot("__io_call_failed") === true) {
+			// Printed by a second eval: the error has no size limit there.
+			const failure = await vm.eval('Lobby __io_call_error print; nil');
+			const message = failure.status === 0 ? failure.output : "Exception: Io call failed and its error could not be printed";
 			if (result.output) writeOutput(result.output);
 			throw new Error(message.trim());
 		}
