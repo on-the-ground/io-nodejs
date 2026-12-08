@@ -93,3 +93,51 @@ Lobby tickDuringEval := method(args,
     for(i, 1, 1000000, i * i)
     jsfunction("clearInterval(tickTimer); return tickCount") call
 )
+
+// Concurrent-call fixtures (test-concurrency.mjs)
+Lobby gated := method(args,
+    channel := args at("channel")
+    name := args at("name")
+    r := Lobby hostGate(channel, name) await
+    Lobby hostNotify(channel, name .. " done")
+    r asString
+)
+Lobby echo := method(args, args at("value"))
+Lobby remember := method(args, Lobby remembered := args at("value"); "ok")
+Lobby recall := method(args, if(Lobby hasLocalSlot("remembered"), Lobby remembered, "missing"))
+Lobby counter := 0
+Lobby incrementAcrossAwait := method(args,
+    seen := Lobby counter
+    Lobby hostGate(args at("channel"), args at("name")) await
+    Lobby counter = seen + 1
+    Lobby counter
+)
+Lobby printAfterGate := method(args,
+    Lobby hostGate(args at("channel"), args at("name")) await
+    "call log" println
+    "call done"
+)
+Lobby evalRanBefore := method(args, Lobby hasLocalSlot("evalRan") asString)
+Lobby mutateAfterGate := method(args,
+    Lobby hostGate(args at("channel"), args at("name")) await
+    Lobby lateMutation := "applied"
+    "late value"
+)
+Lobby exitAfterGate := method(args,
+    Lobby hostGate(args at("channel"), args at("name")) await
+    System exit(5)
+)
+Lobby crashAfterGate := method(args,
+    Lobby hostGate(args at("channel"), args at("name")) await
+    jsfunction("process.exit(9)") call
+)
+Lobby multiline := method(args, "one\ntwo\n")
+Lobby methodCalls := 0
+Lobby returnMethod := method(args, method(Lobby methodCalls = Lobby methodCalls + 1; 42))
+Lobby printText := method(args, args at("text") print; "printed")
+Lobby outputBufferLength := method(args,
+    jsfunction("return globalThis[Symbol.for('@on-the-ground/io-nodejs/outputBufferLength')]()") call
+)
+Lobby bigResult := method(args, "x" repeated(args at("size")))
+Lobby failBig := method(args, Exception raise("x" repeated(128 * 1024)))
+Lobby failNil := method(args, Exception raise(nil))

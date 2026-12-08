@@ -2,8 +2,9 @@
 
 Embed the [Io language](https://iolanguage.org/) in Node.js. This bridge uses the
 WASM runtime and JavaScript bindings from [`@iolanguage/io`](https://www.npmjs.com/package/@iolanguage/io).
-Each Node worker owns an independent Io VM. Public jobs queue in the pool and
-each worker runs one public job at a time.
+Each Node worker owns an independent Io VM. Public jobs queue in the pool. By
+default each worker runs one public job at a time; with `concurrency` it can run
+several `ioCall` jobs at once as separate Io coroutines.
 
 ## Installation
 
@@ -80,6 +81,41 @@ load definitions in each VM with `ioFiles` and pass request state as arguments.
 JS interop runs in the Io worker's JS context. Set `timeSlice` to let JS timers
 and messages on that worker run during a long CPU-bound evaluation.
 
+### Several calls per worker
+
+By default (`concurrency: 1`) a worker runs one public job at a time. With
+`concurrency: N`, a worker runs up to N `ioCall` jobs at once, each in its own Io
+coroutine. While one call awaits a JS Promise (a database query, an HTTP
+request), the others keep running in the same VM, so an I/O-bound service needs
+fewer workers.
+
+```js
+await loadIo({ workers: 2, concurrency: 16, ioFiles: ['./domain.io'] });
+```
+
+Overlapping calls interleave at every `await`, so a call that reads Lobby state,
+awaits, and writes it back can lose another call's update. Calls that share
+VM-local state should pass a `key`:
+
+```js
+await ioCall('addToCart', { userId, sku }, { key: `cart:${userId}` });
+```
+
+Jobs with the same key always go to the same worker and run one at a time, in
+submission order. Jobs without a key go to the least busy worker and carry no
+guarantee about which VM's state they see. Keys pin jobs with `concurrency: 1` as
+well. If a worker is replaced after a crash or VM exit, its keys move to the
+replacement, which starts with fresh state.
+
+`ioEval` always runs alone on its worker: it waits until the calls in flight there
+finish, and later jobs for that worker wait for it. Its `output` therefore never
+contains the output of a concurrent call, though output from detached coroutines
+can still appear. Concurrent calls print to worker stdout as they run, including
+output printed before a failure. The VM only clears its output buffer when an
+evaluation starts, so a worker that runs nothing but concurrent calls runs an
+empty evaluation once about 64 KiB of output has been printed. Jobs sent to it
+meanwhile wait for that evaluation to finish.
+
 ## API
 
 ### `loadIo([wasmPath], [options])`
@@ -95,9 +131,10 @@ created for that load.
 | `maxQueue` | `1000` | Maximum number of jobs waiting for a worker. Excess submissions reject. |
 | `ioFiles` | `[]` | Paths to Io source files loaded in order on every worker. |
 | `timeSlice` | `0` | Maximum uninterrupted evaluation time per scheduler slice, in ms. Zero disables time slicing. |
-| `timeoutMs` | `0` | Foreground deadline after dispatch, in ms. Zero disables the deadline. |
+| `timeoutMs` | `0` | Deadline after dispatch, in ms. Zero disables the deadline. See [Deadlines](#deadlines). |
+| `concurrency` | `1` | Maximum `ioCall` jobs in flight per worker. See [Several calls per worker](#several-calls-per-worker). |
 
-### `ioCall(method, args = {}): Promise<string>`
+### `ioCall(method, args = {}, { key } = {}): Promise<string>`
 
 Calls a method defined directly on Lobby with one Io Map argument. Pass a
 JavaScript object or Map and read fields in Io with `args at("key")`. Keep
@@ -110,9 +147,9 @@ goes to worker stdout. On failure, the caller receives the error and its Io
 backtrace through the rejected Promise. Output from detached coroutines can
 still reach worker stdout independently.
 
-### `ioEval(code): Promise<{ status, output }>`
+### `ioEval(code, { key } = {}): Promise<{ status, output }>`
 
-Evaluates Io source. Status `0` means success, `1` is an Io exception, and `-1`
+Evaluates Io source on a worker that has no other job in flight. Status `0` means success, `1` is an Io exception, and `-1`
 means the VM could not run the evaluation. The output strips a leading REPL
 marker and one trailing newline. It can contain output from other coroutines
 in that VM while the evaluation is active.
@@ -137,6 +174,19 @@ A foreground interrupt leaves detached Io coroutines running on a reused VM.
 Those coroutines can still perform effects or mutate the worker's state.
 When the entire VM must be discarded, call `closeIo()` and await a fresh
 `loadIo()`.
+
+With `concurrency` above 1, a call runs in a background coroutine, which the VM
+cannot interrupt. The deadline then applies to the caller only: the call is
+rejected with `ERR_IO_TIMEOUT`, but it keeps running, and it keeps its slot on
+the worker until Io finishes it. A late completion can still change VM state or
+perform effects, but it never settles the timed-out call again and is never
+returned to another call. A call parked on a Promise that never settles holds
+its slot until the pool is closed or the worker is replaced, so make host
+Promises time out on their own (for example with `AbortSignal.timeout`).
+
+If a VM exits (`System exit`) or its worker crashes, every job in flight on that
+worker is rejected and the worker is replaced. `closeIo()` rejects every job in
+flight and queued.
 
 ## Migrating from 0.3
 
