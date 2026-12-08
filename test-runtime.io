@@ -139,3 +139,5 @@ Lobby outputBufferLength := method(args,
     jsfunction("return globalThis[Symbol.for('@on-the-ground/io-nodejs/outputBufferLength')]()") call
 )
 Lobby bigResult := method(args, "x" repeated(args at("size")))
+Lobby failBig := method(args, Exception raise("x" repeated(128 * 1024)))
+Lobby failNil := method(args, Exception raise(nil))

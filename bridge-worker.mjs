@@ -30,11 +30,24 @@ Lobby __io_bridge := Object clone do(
 			// Read r with getSlot: sending a message to a method value would run it.
 			r = if(getSlot("r") isNil, "", getSlot("r") asString)
 		)
-		if(e, done call(false, "Exception: " .. e error),
-			// Sending the result can fail too (it may not fit the JS bridge). Report that
-			// instead of leaving the call unsettled.
-			e = try(done call(true, r))
-			if(e, done call(false, "Exception: " .. e error)))
+		if(e isNil, return report(done, true, r))
+		m := nil
+		if(try(m = "Exception: " .. e error asString), m = "Exception: " .. e type)
+		report(done, false, m)
+	)
+	// Settle the call even when its value cannot be sent to JS, for example because it
+	// does not fit the JS bridge. Falls back to a short diagnostic.
+	report := method(done, ok, value,
+		sent := try(done call(ok, value))
+		if(sent isNil, return nil)
+		note := nil
+		if(try(note = if(ok,
+				"Exception: Io result could not be sent to JS: " .. sent error,
+				value exSlice(0, 1024) .. "\n... (Io error truncated: " .. value size ..
+					" bytes could not be sent to JS: " .. sent error .. ")")),
+			note = "Exception: Io call failed and its error could not be sent to JS")
+		if(try(done call(false, note)),
+			done call(false, "Exception: Io call failed and its error could not be sent to JS"))
 	)
 )
 nil

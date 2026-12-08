@@ -233,6 +233,23 @@ test("a result that cannot be sent back rejects the call instead of leaving it i
 	assert.deepEqual(await Promise.all([ioCall("echo", { value: "a" }), ioCall("echo", { value: "b" })]), ["a", "b"]);
 });
 
+test("an error that cannot be sent back rejects the call with a short diagnostic", { timeout: 5000 }, async (t) => {
+	await start(t);
+	const truncated = (error) => {
+		assert.match(error.message, /^Exception: x{1000}/);
+		assert.match(error.message, /Io error truncated: \d+ bytes could not be sent to JS: .*serialization overflow/);
+		assert.ok(error.message.length < 2048);
+		return true;
+	};
+	// Both fill the worker's two slots, so the echo is queued behind them.
+	const failures = [assert.rejects(ioCall("failBig"), truncated), assert.rejects(ioCall("failBig"), truncated)];
+	const queued = ioCall("echo", { value: "queued" });
+	await Promise.all(failures);
+	assert.equal(await queued, "queued");
+	await assert.rejects(ioCall("failNil"), /^Error: Exception: /);
+	assert.equal(await ioCall("echo", { value: "after" }), "after");
+});
+
 test("options are validated", async (t) => {
 	await assert.rejects(loadIo({ concurrency: 0 }), RangeError);
 	await start(t);
