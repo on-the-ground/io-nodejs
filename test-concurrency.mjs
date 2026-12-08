@@ -263,7 +263,7 @@ test("concurrent calls convert results and reject methods like serial calls", { 
 test("a result that cannot be sent back rejects the call instead of leaving it in flight", { timeout: 5000 }, async (t) => {
 	await start(t);
 	assert.equal((await ioCall("bigResult", { size: 1024 })).length, 1024);
-	await assert.rejects(ioCall("bigResult", { size: 128 * 1024 }), /serialization overflow/);
+	await assert.rejects(ioCall("bigResult", { size: 128 * 1024 }), { name: "RangeError", code: "ERR_IO_RESULT_TOO_LARGE" });
 	// The slot was released: two more calls fit.
 	assert.deepEqual(await Promise.all([ioCall("echo", { value: "a" }), ioCall("echo", { value: "b" })]), ["a", "b"]);
 });
@@ -308,6 +308,26 @@ test("a failed call carries its Io backtrace in both modes", { timeout: 5000 }, 
 		}
 		const shape = message => message.split("\n").map(line => line.trim().split(/\s+/).slice(0, 2).join(" "));
 		assert.deepEqual(shape(concurrent), shape(serial));
+	}
+});
+
+test("args and results larger than the JS bridge buffer reject with a code in both modes", { timeout: 5000 }, async () => {
+	for (const concurrency of [1, 2]) {
+		await loadIo({ ioFiles: [fixture], workers: 1, concurrency });
+		try {
+			assert.equal((await ioCall("echo", { value: "x".repeat(60 * 1024) })).length, 60 * 1024);
+			await assert.rejects(ioCall("echo", { value: "x".repeat(64 * 1024) }), {
+				name: "RangeError", code: "ERR_IO_ARGS_TOO_LARGE", message: /arguments are too large for the 65536-byte JS bridge buffer/,
+			});
+			assert.equal((await ioCall("bigResult", { size: 63000 })).length, 63000);
+			await assert.rejects(ioCall("bigResult", { size: 70 * 1024 }), {
+				name: "RangeError", code: "ERR_IO_RESULT_TOO_LARGE", message: /result is too large for the 65536-byte JS bridge buffer/,
+			});
+			// Neither failure ran into the worker's other jobs.
+			assert.equal(await ioCall("echo", { value: "after" }), "after");
+		} finally {
+			await closeIo();
+		}
 	}
 });
 

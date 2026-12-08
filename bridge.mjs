@@ -104,10 +104,16 @@ function onJobMessage(pool, slot, message) {
 	}
 
 	if (error === undefined) job.resolve(value);
-	else job.reject(new Error(error));
+	else job.reject(jobError(error, message.code));
 	if (exitCode !== null && exitCode !== undefined) {
 		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
 	}
+}
+
+function jobError(message, code) {
+	const error = code?.startsWith("ERR_IO_") && code.endsWith("_TOO_LARGE") ? new RangeError(message) : new Error(message);
+	if (code !== undefined) error.code = code;
+	return error;
 }
 
 /** Remove a job from its worker and release its capacity, key and timers. */

@@ -54,7 +54,11 @@ export declare function loadIo(wasmPath: string | undefined, options?: LoadIoOpt
  * Call a method defined on Lobby with one Map argument. The result is the
  * return value's Io string representation. Nil returns an empty string.
  * Output from successful calls goes to worker stdout. An Io exception
- * rejects the promise with diagnostic details.
+ * rejects the promise with the error and its Io backtrace.
+ *
+ * The method name and args, and the result, each cross a 64 KiB JS bridge buffer.
+ * Larger values reject with a RangeError whose code is ERR_IO_ARGS_TOO_LARGE or
+ * ERR_IO_RESULT_TOO_LARGE.
  */
 export declare function ioCall(
   method: string,
@@ -65,7 +69,7 @@ export declare function ioCall(
 /**
  * Evaluate source on an available worker. It waits until no other job is in flight
  * on that worker and holds it exclusively. Output of detached coroutines in that VM
- * can still be included.
+ * can still be included. Source longer than 65535 bytes resolves with status -1.
  */
 export declare function ioEval(code: string, options?: IoJobOptions): Promise<IoEvalResult>;
 
