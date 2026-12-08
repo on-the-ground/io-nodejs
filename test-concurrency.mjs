@@ -342,7 +342,7 @@ test("a failed call carries its Io backtrace in both modes", { timeout: 5000 }, 
 	}
 });
 
-test("args and results larger than the JS bridge buffer reject with a code in both modes", { timeout: 5000 }, async () => {
+test("args, results and ioEval source larger than the bridge limits are rejected in both modes", { timeout: 5000 }, async () => {
 	for (const concurrency of [1, 2]) {
 		await loadIo({ ioFiles: [fixture], workers: 1, concurrency });
 		try {
@@ -354,8 +354,16 @@ test("args and results larger than the JS bridge buffer reject with a code in bo
 			await assert.rejects(ioCall("bigResult", { size: 70 * 1024 }), {
 				name: "RangeError", code: "ERR_IO_RESULT_TOO_LARGE", message: /result is too large for the 65536-byte JS bridge buffer/,
 			});
+			// Oversized args are rejected before the Io method runs.
+			await assert.rejects(ioCall("remember", { value: "x".repeat(64 * 1024) }), { code: "ERR_IO_ARGS_TOO_LARGE" });
+			assert.equal(await ioCall("recall"), "missing");
 			// Neither failure ran into the worker's other jobs.
 			assert.equal(await ioCall("echo", { value: "after" }), "after");
+			// ioEval source: up to 65535 bytes.
+			assert.deepEqual(await ioEval("1" + " ".repeat(65534)), { status: 0, output: "1" });
+			const tooLong = await ioEval("1" + " ".repeat(65535));
+			assert.equal(tooLong.status, -1);
+			assert.match(tooLong.output, /input too long \(max 65535 bytes\)/);
 		} finally {
 			await closeIo();
 		}
