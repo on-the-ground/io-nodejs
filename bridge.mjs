@@ -68,7 +68,8 @@ export async function loadIo(wasmPath, options) {
 	}
 	if (currentPool) throw new Error("Io worker pool already initialized. Call closeIo() first.");
 	if (wasmPath !== undefined && typeof wasmPath !== "string") throw new TypeError("wasmPath must be a filesystem path");
-	const pool = createPool(wasmPath === undefined ? options : { ...options, wasm: wasmPath });
+	// Read the options object itself (getters included); the path only overrides `wasm`.
+	const pool = createPool(options, { wasmPath, legacy: true });
 	currentPool = pool;
 	await startPool(pool);
 }
@@ -79,14 +80,14 @@ function wasmFile(wasm) {
 	throw new TypeError("wasm must be a filesystem path or a file: URL");
 }
 
-function createPool(options) {
+function createPool(options, { wasmPath: wasmOverride, legacy = false } = {}) {
 	if (options !== undefined && (options === null || typeof options !== "object")) {
 		throw new TypeError("Io pool options must be an object");
 	}
 	const {
 		wasm, workers = 2, maxQueue = 1000, ioFiles = [], timeSlice = 0, timeoutMs = 0, concurrency = 1,
 	} = options ?? {};
-	const wasmPath = wasmFile(wasm);
+	const wasmPath = wasmOverride ?? wasmFile(wasm);
 	if (!Number.isInteger(workers) || workers < 1) throw new RangeError("workers must be a positive integer");
 	if (!Number.isInteger(maxQueue) || maxQueue < 1) throw new RangeError("maxQueue must be a positive integer");
 	if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("concurrency must be a positive integer");
@@ -97,7 +98,8 @@ function createPool(options) {
 	}
 
 	return {
-		workerData: { wasmPath, ioFiles, timeSlice },
+		// The default pool keeps 1.1's output handling for failed serial calls.
+		workerData: { wasmPath, ioFiles, timeSlice, failedOutputInError: legacy },
 		// lanes[i] is the worker that currently serves lane i. A replacement keeps the lane,
 		// so a key always maps to the same lane.
 		lanes: new Array(workers).fill(null),
@@ -127,13 +129,31 @@ async function startPool(pool) {
 	}
 }
 
-/** Output that Io printed outside an eval goes to the pool's listeners, or to stdout. */
+/**
+ * Output that Io printed outside an eval goes to the pool's listeners, or to stdout.
+ * A listener that throws does not keep the others from hearing the output, and does
+ * not reach the worker's message handler: it is reported as a process warning.
+ */
 function emitOutput(pool, text) {
 	if (pool.outputListeners.size === 0) {
 		process.stdout.write(text);
 		return;
 	}
-	for (const { listener } of [...pool.outputListeners]) listener(text);
+	for (const { listener } of [...pool.outputListeners]) {
+		try {
+			listener(text);
+		} catch (error) {
+			reportListenerError(error);
+		}
+	}
+}
+
+function reportListenerError(error) {
+	const reason = error instanceof Error ? error.message : String(error);
+	const warning = new Error(`An Io output listener threw: ${reason}`, { cause: error });
+	warning.name = "IoOutputListenerWarning";
+	warning.code = "ERR_IO_OUTPUT_LISTENER";
+	process.emitWarning(warning);
 }
 
 function spawnWorker(pool, lane) {

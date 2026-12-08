@@ -133,3 +133,68 @@ test("every listener hears the output, and a wasm file URL loads", { timeout: 10
 	assert.deepEqual(heard, [["both\n"], ["both\n"]]);
 	assert.throws(() => pool.onOutput("nope"), /listener must be a function/);
 });
+
+test("a listener that throws leaves other listeners, calls and pools working", { timeout: 10000 }, async (t) => {
+	const warnings = [];
+	const onWarning = warning => { if (warning.code === "ERR_IO_OUTPUT_LISTENER") warnings.push(warning); };
+	process.on("warning", onWarning);
+	t.after(() => process.off("warning", onWarning));
+
+	const pool = await load(t, {
+		workers: 1, ioFiles: [await ioFile(t, 'Lobby say := method(args, args at("text") println; "said")')],
+	});
+	const other = await load(t, { workers: 1 });
+	pool.onOutput(() => { throw new Error("listener failed"); });
+	const heard = [];
+	pool.onOutput(text => heard.push(text));
+
+	assert.equal(await pool.call("say", { text: "from a call" }), "said");
+	await pool.eval('coroDoLater(wait(0.02); "from a timer" println)');
+	await until(() => heard.length === 2 && warnings.length === 2);
+	assert.deepEqual(heard, ["from a call\n", "from a timer\n"]);
+	assert.equal(warnings[0].name, "IoOutputListenerWarning");
+	assert.match(warnings[0].message, /listener failed/);
+	assert.equal(warnings[0].cause.message, "listener failed");
+
+	assert.equal(await pool.call("say", { text: "again" }), "said");
+	assert.deepEqual(await other.eval("1 + 1"), { status: 0, output: "2" });
+});
+
+test("what a failed call printed goes to onOutput, and the error holds only the exception", { timeout: 10000 }, async (t) => {
+	for (const concurrency of [1, 2]) {
+		const pool = await load(t, {
+			workers: 1, concurrency,
+			ioFiles: [await ioFile(t, 'Lobby fail := method(args, "before failure" println; Exception raise("failure detail"))')],
+		});
+		let heard = "";
+		pool.onOutput(text => { heard += text; });
+		const error = await pool.call("fail").then(() => assert.fail("the call resolved"), e => e);
+		assert.match(error.message, /^Exception: failure detail\n/, `concurrency ${concurrency}`);
+		assert.doesNotMatch(error.message, /before failure/, `concurrency ${concurrency}`);
+		assert.equal(heard, "before failure\n", `concurrency ${concurrency}`);
+
+		await assert.rejects(pool.call("missing"), /^Error: Unknown Lobby method: missing|Unknown Lobby method: missing/);
+		assert.equal(heard, "before failure\n");
+	}
+});
+
+test("the default pool keeps 1.1 output for failed calls", { timeout: 10000 }, async (t) => {
+	await loadIo({ workers: 1, ioFiles: [await ioFile(t, 'Lobby fail := method(args, "before failure" println; Exception raise("failure detail"))')] });
+	t.after(closeIo);
+	const stdout = captureStdout(t);
+	await assert.rejects(ioCall("fail"), error => /before failure\n[\s\S]*Exception: failure detail/.test(error.message));
+	stdout.restore();
+	assert.equal(stdout.text, "");
+});
+
+test("loadIo(path, options) reads options through getters", { timeout: 10000 }, async (t) => {
+	const file = await ioFile(t, 'Lobby who := method(args, "getter")');
+	class Options {
+		get workers() { return 1; }
+		get ioFiles() { return [file]; }
+	}
+	const require = createRequire(import.meta.url);
+	await loadIo(require.resolve("@iolanguage/io/io_browser.wasm"), new Options());
+	t.after(closeIo);
+	assert.equal(await ioCall("who"), "getter");
+});

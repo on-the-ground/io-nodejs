@@ -3,7 +3,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { Io } from "@iolanguage/io";
 
 const CALL_SOURCE = await readFile(new URL("./io/call.io", import.meta.url), "utf8");
-const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes"];
+const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes", "__io_call_error"];
 
 const EXIT_POLL_MS = 25;
 // The C output buffer is only cleared when an eval starts. Workers that only run
@@ -23,7 +23,7 @@ async function compileWasm(path) {
 	return wasm;
 }
 
-const { wasmPath, ioFiles, timeSlice } = workerData;
+const { wasmPath, ioFiles, timeSlice, failedOutputInError } = workerData;
 const vm = await Io.load({
 	wasm: wasmPath === undefined ? undefined : await compileWasm(wasmPath),
 	timeSlice,
@@ -153,6 +153,14 @@ async function callLobby(method, args) {
 		});
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
+		const failure = vm.lobby.getSlot("__io_call_error");
+		if (failure !== null && failure !== undefined) {
+			const message = typeof failure === "string" ? failure : "Exception: Io call failed and its error could not be sent to JS";
+			// 1.1 put what a failed call printed into its error. The default pool keeps that.
+			if (failedOutputInError) throw new Error((result.output + message).trim());
+			if (result.output) writeOutput(result.output);
+			throw new Error(message.trim());
+		}
 		const value = vm.lobby.getSlot("__io_call_result");
 		if (typeof value !== "string") {
 			// The bridge reads a value that does not fit its buffer as null.

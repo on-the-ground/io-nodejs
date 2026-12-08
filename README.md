@@ -181,9 +181,9 @@ routing user input to methods.
 
 The result is the Io string representation of the final value, with `nil`
 represented as an empty string. What the call prints goes to
-[`onOutput`](#onoutputlistener---void) before the call resolves. On failure,
-the caller receives the error and its Io backtrace through the rejected
-Promise.
+[`onOutput`](#onoutputlistener---void) before the call settles, whether it
+succeeds or fails, with any `concurrency`. On failure, the rejected Promise
+carries only the Io exception and its backtrace (cut at 16000 characters).
 
 The method name and args are copied into the VM through a 64 KiB JS bridge
 buffer, and so is the result. If they do not fit, the call rejects with a
@@ -208,6 +208,11 @@ with none, it is written to `process.stdout`. Returns a function that
 unsubscribes. Output that JS code in a worker writes itself (`console.log`)
 does not pass through here.
 
+A listener that throws does not stop the other listeners, the call, or the
+pool. Its error is reported with `process.emitWarning` as an
+`IoOutputListenerWarning` with code `ERR_IO_OUTPUT_LISTENER`, and the original
+error as its `cause`.
+
 ```js
 const unsubscribe = io.onOutput(text => logger.info(text.trimEnd()));
 ```
@@ -224,7 +229,9 @@ The module-level functions from 1.1 still work and will be removed in 2.0. They
 drive one default pool, which can run next to `IoPool` instances:
 `loadIo([wasmPath], [options])` loads it (and throws if it is already loaded),
 `ioCall` and `ioEval` submit to it, and `closeIo()` disposes it so that
-`loadIo` can load it again. Its output always goes to `process.stdout`.
+`loadIo` can load it again. Its output always goes to `process.stdout`. As in
+1.1, when a call fails with `concurrency: 1`, what it printed is put in the
+error message instead of on `process.stdout`.
 
 ### Deadlines
 

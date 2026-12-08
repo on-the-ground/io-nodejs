@@ -74,8 +74,8 @@ export declare class IoPool {
   /**
    * Call a method defined on Lobby with one Map argument. The result is the
    * return value's Io string representation. Nil returns an empty string.
-   * What the call prints goes to `onOutput`, before the call resolves. An Io
-   * exception rejects the promise with the error and its Io backtrace.
+   * What the call prints goes to `onOutput` before the call settles, also when it
+   * fails. An Io exception rejects the promise with only the error and its Io backtrace.
    *
    * The method name and args, and the result, each cross a 64 KiB JS bridge buffer.
    * Larger values reject with a RangeError whose code is ERR_IO_ARGS_TOO_LARGE or
@@ -90,8 +90,10 @@ export declare class IoPool {
   /**
    * Receive output that Io prints outside `eval`: from calls, timers, detached
    * coroutines and actors, on any worker of this pool. While any listener is
-   * subscribed, that output goes to the listeners instead of process.stdout.
-   * Returns a function that unsubscribes.
+   * subscribed, that output goes to the listeners instead of process.stdout. A
+   * listener that throws does not stop the others or the pool: its error is reported
+   * with process.emitWarning as an IoOutputListenerWarning (code ERR_IO_OUTPUT_LISTENER,
+   * the error as `cause`). Returns a function that unsubscribes.
    */
   onOutput(listener: (text: string) => void): () => void;
 
@@ -114,7 +116,8 @@ export declare function loadIo(options?: LoadIoOptions): Promise<void>;
 export declare function loadIo(wasmPath: string | undefined, options?: LoadIoOptions): Promise<void>;
 
 /**
- * Call a Lobby method on the default pool. Output goes to process.stdout.
+ * Call a Lobby method on the default pool. Output goes to process.stdout. With
+ * `concurrency: 1`, what a failed call printed is in its error message, as in 1.1.
  * @deprecated Use `IoPool#call()`.
  */
 export declare function ioCall(
