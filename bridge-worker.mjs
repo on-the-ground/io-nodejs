@@ -2,64 +2,9 @@ import { readFile } from "node:fs/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { Io } from "@iolanguage/io";
 
-const CALL_SOURCE = `
-if(Lobby hasLocalSlot(Lobby __io_call_method) not, Exception raise("Unknown Lobby method: " .. Lobby __io_call_method))
-if((Lobby getSlot(Lobby __io_call_method) type != "Block") or(Lobby getSlot(Lobby __io_call_method) isActivatable not),
-	Exception raise("Unknown Lobby method: " .. Lobby __io_call_method))
-Lobby setSlot("__io_call_result", Lobby perform(Lobby __io_call_method asSymbol, Lobby __io_call_args))
-Lobby setSlot("__io_call_result", if(Lobby getSlot("__io_call_result") isNil, "", Lobby getSlot("__io_call_result") asString))
-// Bytes the result takes on the JS bridge, so that JS can tell why a read failed.
-Lobby setSlot("__io_call_result_bytes",
-	if(Lobby getSlot("__io_call_result") type == "Sequence", Lobby getSlot("__io_call_result") asUTF8 sizeInBytes, -1))
-nil
-`;
+const CALL_SOURCE = await readFile(new URL("./io/call.io", import.meta.url), "utf8");
 const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes"];
 
-// Concurrent calls: each runs in its own coroutine and reports back through `done`.
-// Same method check and result conversion as CALL_SOURCE. Not a Block, so ioCall cannot reach it.
-const BRIDGE_SOURCE = `
-Lobby __io_bridge := Object clone do(
-	spawn := method(name, args, done,
-		coroDoLater(Lobby __io_bridge run(name, args, done))
-		nil
-	)
-	run := method(name, args, done,
-		r := nil
-		e := try(
-			if(Lobby hasLocalSlot(name) not, Exception raise("Unknown Lobby method: " .. name))
-			if((Lobby getSlot(name) type != "Block") or(Lobby getSlot(name) isActivatable not),
-				Exception raise("Unknown Lobby method: " .. name))
-			r = Lobby perform(name asSymbol, args)
-			// Read r with getSlot: sending a message to a method value would run it.
-			r = if(getSlot("r") isNil, "", getSlot("r") asString)
-		)
-		if(e isNil, return report(done, true, r))
-		// The same text a failed eval prints: the error and its Io backtrace.
-		m := nil
-		try(m = e coroutine backTraceString)
-		if(m isNil or(m type != "Sequence") or(m isEmpty),
-			if(try(m = "Exception: " .. e error asString), m = "Exception: " .. e type))
-		report(done, false, m)
-	)
-	// Settle the call even when its value cannot be sent to JS, for example because it
-	// does not fit the JS bridge. Falls back to a short diagnostic.
-	report := method(done, ok, value,
-		sent := try(done call(ok, value))
-		if(sent isNil, return nil)
-		note := nil
-		if(try(note = if(ok,
-				"Exception: Io result could not be sent to JS: " .. sent error,
-				value exSlice(0, 1024) .. "\n... (Io error truncated: " .. value size ..
-					" bytes could not be sent to JS: " .. sent error .. ")")),
-			note = "Exception: Io call failed and its error could not be sent to JS")
-		code := nil
-		try(if(ok and(sent error asString containsSeq("overflow")), code = "ERR_IO_RESULT_TOO_LARGE"))
-		if(try(done call(false, note, code)),
-			done call(false, "Exception: Io call failed and its error could not be sent to JS"))
-	)
-)
-nil
-`;
 const EXIT_POLL_MS = 25;
 // The C output buffer is only cleared when an eval starts. Workers that only run
 // concurrent calls start no eval, so run an empty one once this much output has piled up.
@@ -120,7 +65,9 @@ async function drainOutput() {
 // Test hook: the length of the VM's C output buffer.
 globalThis[Symbol.for("@on-the-ground/io-nodejs/outputBufferLength")] = () => vm.wasm.exports.io_get_output_len();
 
-const setup = await vm.eval(BRIDGE_SOURCE);
+// Concurrent calls: each runs in its own coroutine and reports back through `done`.
+// Same method check and result conversion as CALL_SOURCE. Not a Block, so ioCall cannot reach it.
+const setup = await vm.eval(await readFile(new URL("./io/bridge.io", import.meta.url), "utf8"));
 if (setup.status !== 0) throw new Error(`Failed to set up Io call bridge: ${setup.output.trim()}`);
 const bridge = vm.lobby.__io_bridge();
 const spawned = new Set();

@@ -19,6 +19,7 @@
     "bridge-worker.mjs",
     "bridge.mjs",
     "bridge.d.ts",
+    "io/",
     "README.md",
     "LICENSE"
   ],
