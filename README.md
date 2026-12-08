@@ -1,4 +1,4 @@
-# io-nodejs-bridge
+# @on-the-ground/io-nodejs
 
 Embed the [Io language](https://iolanguage.org/) in Node.js. This bridge uses the
 WASM runtime and JavaScript bindings from [`@iolanguage/io`](https://www.npmjs.com/package/@iolanguage/io).
@@ -81,6 +81,42 @@ load definitions in each VM with `ioFiles` and pass request state as arguments.
 JS interop runs in the Io worker's JS context. Set `timeSlice` to let JS timers
 and messages on that worker run during a long CPU-bound evaluation.
 
+### Where Io cannot wait
+
+A coroutine can wait almost anywhere, including inside `foreach`, `while`,
+`map` and other blocks. It cannot suspend while the C or JS code that ran the
+block is still on the stack. There, a wait that has to suspend raises
+`can't wait or switch coroutines here` (from a JS callback the error currently
+reads `JS error in call`). That includes `wait`, `yield`, awaiting a JS Promise
+(even one that JS has already resolved, until Io has seen it settle), and using
+an `@` result that is not ready yet. Awaiting a future that has already settled
+does not suspend and works. Two cases (`sortInPlace(expr)` is not one: it
+computes the keys before it sorts):
+
+- The comparator of `sortBy` and `sortInPlaceBy`. C's sort runs the block and
+  needs the answer before it can continue.
+- An Io block that JS calls while an Io-to-JS call is still running: an array
+  callback, a comparator, a `JSON.stringify` replacer, and also an
+  `EventEmitter` listener that `emit()` runs during that call, even if JS
+  ignores its result. A block that JS runs later, from a timer or another
+  task, can wait.
+
+So callbacks that C or JS runs during a call should never wait: do the I/O first and compute
+afterwards. This also applies to code that only looks synchronous. A lazy getter
+that loads on first use fails only when its cache is cold:
+
+```io
+User score := method(if(cached isNil, cached = fetchScore(id)); cached)
+
+users sortBy(block(a, b, a score < b score))      // fails when a score is not cached
+users foreach(u, u score)                         // load first, outside the comparator
+users sortBy(block(a, b, a score < b score))      // then sort
+```
+
+`timeSlice` cannot help there either. A slice hands control back to JS by
+pausing the coroutine, so an endless loop inside such a callback blocks the
+worker thread until the worker is replaced (see [Deadlines](#deadlines)).
+
 ### Several calls per worker
 
 By default (`concurrency: 1`) a worker runs one public job at a time. With
@@ -147,10 +183,17 @@ goes to worker stdout. On failure, the caller receives the error and its Io
 backtrace through the rejected Promise. Output from detached coroutines can
 still reach worker stdout independently.
 
+The method name and args are copied into the VM through a 64 KiB JS bridge
+buffer, and so is the result. If they do not fit, the call rejects with a
+`RangeError` whose `code` is `ERR_IO_ARGS_TOO_LARGE` (nothing ran) or
+`ERR_IO_RESULT_TOO_LARGE` (the method ran). Pass large data by reference, for
+example a key that the Io method uses to load it.
+
 ### `ioEval(code, { key } = {}): Promise<{ status, output }>`
 
 Evaluates Io source on a worker that has no other job in flight. Status `0` means success, `1` is an Io exception, and `-1`
-means the VM could not run the evaluation. The output strips a leading REPL
+means the VM could not run the evaluation, for example when the source is longer
+than 65535 bytes. The output strips a leading REPL
 marker and one trailing newline. It can contain output from other coroutines
 in that VM while the evaluation is active.
 
@@ -183,6 +226,28 @@ perform effects, but it never settles the timed-out call again and is never
 returned to another call. A call parked on a Promise that never settles holds
 its slot until the pool is closed or the worker is replaced, so make host
 Promises time out on their own (for example with `AbortSignal.timeout`).
+
+The pool replaces a worker, rejecting the other calls in flight on it, when:
+
+- every slot is held by a call that has timed out,
+- a timed-out call keeps a queued job waiting for another `timeoutMs`: a later
+  call with the same `key`, or an `ioEval`, which needs an idle worker. The
+  queued job then runs on the replacement, after the timed-out call has
+  stopped, so calls with one key never overlap, or
+- the worker does not answer a liveness check within `max(250 ms, 2 × timeSlice)`
+  after one of its calls timed out. That happens when Io computes without ever
+  waiting and there is no `timeSlice`, or inside a callback such as a `sortBy`
+  comparator, where a time slice cannot return control to JS.
+
+A worker that still answers and has free slots keeps its state.
+
+Terminating a worker stops Io but cannot cut short a synchronous host call
+that is still running on its thread, such as `child_process.spawnSync`. The
+replacement serves unkeyed jobs at once, but jobs with a `key` of that worker
+wait until the old worker has exited, so calls with one key never overlap. If
+it has not exited within `max(timeoutMs, 250 ms, 2 × timeSlice)`, those jobs,
+and new ones, reject with code `ERR_IO_WORKER_STOPPING` until it does. With
+`timeoutMs: 0` there are no deadlines, so none of this applies.
 
 If a VM exits (`System exit`) or its worker crashes, every job in flight on that
 worker is rejected and the worker is replaced. `closeIo()` rejects every job in
@@ -218,6 +283,8 @@ Nested plain JS objects are accessible through the JS bridge, for example
 `args at("metadata") get("label")`. Promises and thenables created in the
 worker's JS context become Io Futures. Arguments submitted to the pool also
 have to cross Node's worker message boundary, so pass worker-cloneable data.
+Values copied by the bridge share one 64 KiB buffer per crossing (see
+[`ioCall`](#iocallmethod-args----key----promisestring)).
 
 ## License
 

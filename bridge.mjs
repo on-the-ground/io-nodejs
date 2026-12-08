@@ -33,7 +33,9 @@ export async function loadIo(wasmPath, options) {
 		workers: new Set(),
 		terminations: new Set(),
 		queue: [],
-		busyKeys: new Set(),
+		busyKeys: new Map(),
+		// Lanes whose replaced worker has not exited yet: lane -> { pending, expired, timer }.
+		stopping: new Map(),
 		maxQueue,
 		timeoutMs,
 		concurrency,
@@ -76,6 +78,13 @@ function spawnWorker(pool, lane) {
 
 function onJobMessage(pool, slot, message) {
 	const { id, error, value, exitCode } = message;
+	if (message.pong !== undefined) {
+		if (slot.probe?.id === message.pong) {
+			clearTimeout(slot.probe.timer);
+			slot.probe = undefined;
+		}
+		return;
+	}
 	if (message.exited) {
 		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
 		return;
@@ -97,10 +106,16 @@ function onJobMessage(pool, slot, message) {
 	}
 
 	if (error === undefined) job.resolve(value);
-	else job.reject(new Error(error));
+	else job.reject(jobError(error, message.code));
 	if (exitCode !== null && exitCode !== undefined) {
 		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
 	}
+}
+
+function jobError(message, code) {
+	const error = code?.startsWith("ERR_IO_") && code.endsWith("_TOO_LARGE") ? new RangeError(message) : new Error(message);
+	if (code !== undefined) error.code = code;
+	return error;
 }
 
 /** Remove a job from its worker and release its capacity, key and timers. */
@@ -116,6 +131,8 @@ function takeJob(pool, slot, job) {
 function retireWorker(pool, slot, error) {
 	if (slot.retired) return;
 	slot.retired = true;
+	clearTimeout(slot.probe?.timer);
+	clearTimeout(slot.stall);
 	slot.rejectInit?.(error);
 	for (const job of [...slot.jobs.values()]) {
 		takeJob(pool, slot, job);
@@ -129,14 +146,67 @@ function retireWorker(pool, slot, error) {
 		() => pool.terminations.delete(termination),
 		() => pool.terminations.delete(termination),
 	);
+	return termination;
 }
 
 function recoverWorker(pool, slot, error) {
 	if (slot.retired) return;
 	const replace = slot.ready && pool.ready && !pool.closing;
-	retireWorker(pool, slot, error);
+	const termination = retireWorker(pool, slot, error);
 	if (replace) {
+		holdLane(pool, slot.lane, termination);
 		spawnWorker(pool, slot.lane).catch(startupError => loseLane(pool, slot.lane, startupError));
+	}
+}
+
+/**
+ * Terminating a worker stops Io, but not a synchronous host call that is still
+ * running on that thread (such as `child_process.spawnSync`). Until the old worker
+ * has exited, keyed jobs of its lane wait, so that calls with one key never overlap.
+ * The replacement serves unkeyed jobs meanwhile. If the old worker has not exited
+ * within the recovery bound, the lane's queued and new keyed jobs are rejected
+ * until it does.
+ */
+function holdLane(pool, lane, termination) {
+	let hold = pool.stopping.get(lane);
+	if (!hold) {
+		hold = { pending: 0, expired: false };
+		const bound = recoveryMs(pool);
+		hold.timer = setTimeout(() => {
+			if (pool.closing || pool.stopping.get(lane) !== hold) return;
+			hold.expired = true;
+			rejectLaneJobs(pool, lane, stoppingError(bound));
+			drain(pool);
+		}, bound);
+		pool.stopping.set(lane, hold);
+	}
+	hold.pending++;
+	const release = () => {
+		if (--hold.pending > 0) return;
+		clearTimeout(hold.timer);
+		if (pool.stopping.get(lane) === hold) pool.stopping.delete(lane);
+		drain(pool);
+	};
+	termination.then(release, release);
+}
+
+function recoveryMs(pool) {
+	return Math.max(pool.timeoutMs, graceMs(pool));
+}
+
+function stoppingError(bound) {
+	const error = new Error(`The Io worker for this key is still stopping after ${bound} ms: a replaced worker has not exited`);
+	error.code = "ERR_IO_WORKER_STOPPING";
+	return error;
+}
+
+function rejectLaneJobs(pool, lane, error) {
+	for (let i = pool.queue.length - 1; i >= 0; i--) {
+		const job = pool.queue[i];
+		if (job.lane === lane) {
+			pool.queue.splice(i, 1);
+			job.reject(error);
+		}
 	}
 }
 
@@ -163,15 +233,51 @@ function onDeadline(pool, slot, job) {
 	job.reject(error);
 
 	// A concurrent call runs in a background coroutine, which the VM cannot interrupt.
-	// Only the caller's deadline applies: the call keeps its capacity until Io finishes it.
-	if (!job.exclusive) return;
+	// The call keeps its capacity until Io finishes it, unless the worker has to go.
+	if (!job.exclusive) {
+		onConcurrentDeadline(pool, slot);
+		drain(pool);
+		return;
+	}
 
 	// Keep the worker occupied until the eval settles or the worker is replaced.
 	try {
 		slot.worker.postMessage({ type: "interrupt", id: job.id });
-		const grace = Math.min(MAX_TIMER_MS, Math.max(250, 2 * pool.workerData.timeSlice));
-		job.interruptDeadline = setTimeout(() => recoverWorker(pool, slot, error), grace);
+		job.interruptDeadline = setTimeout(() => recoverWorker(pool, slot, error), graceMs(pool));
 	} catch {
+		recoverWorker(pool, slot, error);
+	}
+}
+
+function graceMs(pool) {
+	return Math.min(MAX_TIMER_MS, Math.max(250, 2 * pool.workerData.timeSlice));
+}
+
+/**
+ * Replace the worker when it can no longer serve jobs: every slot is held by a call
+ * that already timed out, or the worker thread does not answer. The thread is
+ * blocked when Io computes without ever waiting and without a time slice, or inside
+ * a callback that a C primitive runs (such as a sortBy comparator), where a time
+ * slice cannot hand control back to JS.
+ */
+function onConcurrentDeadline(pool, slot) {
+	const jobs = [...slot.jobs.values()];
+	if (jobs.length >= pool.concurrency && jobs.every(job => job.expired)) {
+		recoverWorker(pool, slot, new Error(`Io worker replaced: all ${pool.concurrency} calls in flight timed out`));
+		return;
+	}
+	if (slot.probe) return;
+	const grace = graceMs(pool);
+	const probe = { id: ++nextJobId };
+	probe.timer = setTimeout(() => {
+		if (slot.probe === probe) {
+			recoverWorker(pool, slot, new Error(`Io worker replaced: it did not respond within ${grace} ms after a call timed out`));
+		}
+	}, grace);
+	slot.probe = probe;
+	try {
+		slot.worker.postMessage({ type: "ping", id: probe.id });
+	} catch (error) {
 		recoverWorker(pool, slot, error);
 	}
 }
@@ -193,9 +299,19 @@ function drain(pool) {
 	// cannot keep that worker busy forever. Exclusive jobs (ioEval, or every call when
 	// concurrency is 1) need an idle worker; keyed jobs need their lane's worker.
 	const reserved = new Set();
+	// Workers where a call that already timed out keeps a queued job waiting.
+	const stalled = new Set();
 	for (let i = 0; i < pool.queue.length;) {
 		const job = pool.queue[i];
+		// A keyed job whose lane's previous worker is still stopping waits without
+		// reserving the replacement, which unkeyed jobs can use meanwhile.
+		if (job.lane !== undefined && pool.stopping.has(job.lane)) {
+			i++;
+			continue;
+		}
 		if (job.key !== undefined && pool.busyKeys.has(job.key)) {
+			const holder = pool.busyKeys.get(job.key);
+			if (isLingering(holder)) stalled.add(holder.slot);
 			i++;
 			continue;
 		}
@@ -209,15 +325,43 @@ function drain(pool) {
 		if (job.exclusive || job.lane !== undefined) {
 			const wait = candidates.find(slot => !reserved.has(slot));
 			if (wait) reserved.add(wait);
+			if (wait && job.exclusive && [...wait.jobs.values()].some(isLingering)) stalled.add(wait);
 		}
 		i++;
+	}
+	watchStalls(pool, stalled);
+}
+
+/** A concurrent call that timed out but still runs: only Io finishing it, or the worker going, frees it. */
+function isLingering(job) {
+	return job.expired && !job.exclusive;
+}
+
+/**
+ * A timed-out call that never finishes would hold its key, or keep an ioEval from
+ * getting an idle worker, forever. When it keeps a queued job waiting for another
+ * timeoutMs, replace the worker. The queued job then runs on the replacement, after
+ * the timed-out call has stopped, so per-key order holds.
+ */
+function watchStalls(pool, stalled) {
+	for (const slot of pool.workers) {
+		if (!stalled.has(slot)) {
+			clearTimeout(slot.stall);
+			slot.stall = undefined;
+		} else if (slot.stall === undefined) {
+			slot.stall = setTimeout(() => {
+				slot.stall = undefined;
+				recoverWorker(pool, slot, new Error(`Io worker replaced: a timed-out call kept queued jobs waiting for ${pool.timeoutMs} ms`));
+			}, pool.timeoutMs);
+		}
 	}
 }
 
 function dispatch(pool, slot, job) {
+	job.slot = slot;
 	slot.jobs.set(job.id, job);
 	if (job.exclusive) slot.exclusive = true;
-	if (job.key !== undefined) pool.busyKeys.add(job.key);
+	if (job.key !== undefined) pool.busyKeys.set(job.key, job);
 	try {
 		slot.worker.postMessage(job.payload);
 		if (pool.timeoutMs > 0) job.deadline = setTimeout(() => onDeadline(pool, slot, job), pool.timeoutMs);
@@ -257,6 +401,9 @@ function enqueue(payload, { key, exclusive }) {
 	if (lane !== undefined && pool.lanes[lane] === null) {
 		return Promise.reject(new Error(`The Io worker for key ${JSON.stringify(key)} could not be restarted.`));
 	}
+	if (lane !== undefined && pool.stopping.get(lane)?.expired) {
+		return Promise.reject(stoppingError(recoveryMs(pool)));
+	}
 	if (pool.queue.length >= pool.maxQueue) {
 		return Promise.reject(new Error(`Queue full (max ${pool.maxQueue})`));
 	}
@@ -276,6 +423,7 @@ function stopPool(pool, error) {
 	if (!pool.closing) {
 		pool.closing = Promise.resolve().then(async () => {
 			rejectQueuedJobs(pool, error);
+			for (const hold of pool.stopping.values()) clearTimeout(hold.timer);
 			for (const slot of pool.workers) retireWorker(pool, slot, error);
 			await Promise.allSettled(pool.terminations);
 			if (currentPool === pool) currentPool = undefined;

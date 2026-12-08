@@ -87,6 +87,9 @@ Lobby serializedArgs := method(args,
 Lobby neverSettles := method(args, jsfunction("return new Promise(() => {})") call await)
 Lobby timeoutWithDetached := method(args, leaveDetached(args); neverSettles(args))
 Lobby spin := method(args, loop(nil))
+# Blocks the worker thread in a synchronous host call that terminate() cannot cut short.
+Lobby blockHost := method(args,
+    jsfunction("process.getBuiltinModule('node:child_process').spawnSync(process.execPath, ['-e', arguments[0]]); return 1") call(args at("script")))
 
 Lobby tickDuringEval := method(args,
     jsfunction("globalThis.tickCount = 0; globalThis.tickTimer = setInterval(() => tickCount++, 1)") call
@@ -141,3 +144,11 @@ Lobby outputBufferLength := method(args,
 Lobby bigResult := method(args, "x" repeated(args at("size")))
 Lobby failBig := method(args, Exception raise("x" repeated(128 * 1024)))
 Lobby failNil := method(args, Exception raise(nil))
+// The comparator runs inside C qsort, where a time slice cannot return to JS.
+Lobby sortForever := method(args, list(2, 1) sortBy(block(a, b, loop(nil); a < b)))
+Lobby failNested := method(args, failNestedInner(args))
+Lobby failNestedInner := method(args, Exception raise("nested failure"))
+Lobby failAfterAwait := method(args,
+    jsfunction("return Promise.resolve(1)") call await
+    Exception raise("failure after await")
+)
