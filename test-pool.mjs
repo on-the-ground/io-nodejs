@@ -254,3 +254,20 @@ test("non-ASCII results and errors cross the bridge as UTF-8 in both modes", { t
 		}
 	}
 });
+
+test("a call whose result cannot cross the bridge still delivers its output", { timeout: 10000 }, async (t) => {
+	const file = await ioFile(t, [
+		'Lobby big := method(args, "before large result" println; "x" repeated(65536))',
+		'Lobby notText := method(args, "before bad result" println; o := Object clone; o asString := method(5); o)',
+	].join("\n"));
+	for (const concurrency of [1, 2]) {
+		const pool = await load(t, { workers: 1, concurrency, ioFiles: [file] });
+		let heard = "";
+		pool.onOutput(text => { heard += text; });
+		await assert.rejects(pool.call("big"), { code: "ERR_IO_RESULT_TOO_LARGE" });
+		assert.equal(heard, "before large result\n", `concurrency ${concurrency}`);
+		heard = "";
+		await assert.rejects(pool.call("notText"), /asString must return a string/);
+		assert.equal(heard, "before bad result\n", `concurrency ${concurrency}`);
+	}
+});

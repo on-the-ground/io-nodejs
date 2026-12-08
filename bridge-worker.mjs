@@ -156,12 +156,14 @@ async function callLobby(method, args) {
 		});
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
+		// What the method printed is delivered however the call ends: with a value, an Io
+		// exception, or a result that cannot cross the bridge.
+		if (result.output) writeOutput(result.output);
 		if (vm.lobby.getSlot("__io_call_failed") === true) {
 			// The error arrives in pieces that each fit the bridge buffer, so it is never cut.
 			const count = vm.lobby.getSlot("__io_call_error_count");
 			let message = "";
 			for (let i = 0; i < count; i++) message += bridge.errorChunk(i);
-			if (result.output) writeOutput(result.output);
 			throw new Error(message.trim());
 		}
 		const value = vm.lobby.getSlot("__io_call_result");
@@ -171,7 +173,6 @@ async function callLobby(method, args) {
 			if (bytes + STRING_HEADER_BYTES > BRIDGE_BYTES) throw sizeError("ERR_IO_RESULT_TOO_LARGE", "Io call result is");
 			throw new TypeError("Io result asString must return a string");
 		}
-		if (result.output) writeOutput(result.output);
 		return value;
 	} finally {
 		if (vm.exitCode === null) {
