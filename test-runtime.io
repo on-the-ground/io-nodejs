@@ -141,3 +141,5 @@ Lobby outputBufferLength := method(args,
 Lobby bigResult := method(args, "x" repeated(args at("size")))
 Lobby failBig := method(args, Exception raise("x" repeated(128 * 1024)))
 Lobby failNil := method(args, Exception raise(nil))
+// The comparator runs inside C qsort, where a time slice cannot return to JS.
+Lobby sortForever := method(args, list(2, 1) sortBy(block(a, b, loop(nil); a < b)))

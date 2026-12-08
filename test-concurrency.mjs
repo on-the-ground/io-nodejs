@@ -178,6 +178,41 @@ test("a deadline rejects the caller while the call keeps its capacity until Io f
 	assert.deepEqual(await ioEval("Lobby lateMutation"), { status: 0, output: "applied" });
 });
 
+for (const { name, method, timeSlice } of [
+	{ name: "a loop with no time slice", method: "spin", timeSlice: 0 },
+	{ name: "a loop inside a sortBy comparator", method: "sortForever", timeSlice: 50 },
+]) {
+	test(`a worker blocked by ${name} after a deadline is replaced`, { timeout: 5000 }, async (t) => {
+		await start(t, { timeoutMs: 1000, timeSlice });
+		assert.equal(await ioCall("remember", { value: "old" }), "ok");
+		const blocked = ioCall(method);
+		await new Promise(resolve => setTimeout(resolve, 500));
+		// Dispatched to the blocked worker; its own deadline is later than the replacement.
+		const other = ioCall("echo", { value: "never runs" });
+		await assert.rejects(blocked, { code: "ERR_IO_TIMEOUT" });
+		await assert.rejects(other, /did not respond within 250 ms after a call timed out/);
+		// The replacement serves jobs and starts with fresh state.
+		assert.equal(await ioCall("recall"), "missing");
+	});
+}
+
+test("a responsive worker keeps its state when a call times out", { timeout: 5000 }, async (t) => {
+	await start(t, { timeoutMs: 300 });
+	assert.equal(await ioCall("remember", { value: "kept" }), "ok");
+	await assert.rejects(ioCall("neverSettles"), { code: "ERR_IO_TIMEOUT" });
+	await new Promise(resolve => setTimeout(resolve, 400));
+	assert.equal(await ioCall("recall"), "kept");
+});
+
+test("a worker whose slots are all held by timed-out calls is replaced", { timeout: 5000 }, async (t) => {
+	await start(t, { timeoutMs: 300 });
+	assert.equal(await ioCall("remember", { value: "old" }), "ok");
+	const stuck = [ioCall("neverSettles"), ioCall("neverSettles")];
+	const queued = ioCall("recall");
+	for (const call of stuck) await assert.rejects(call, { code: "ERR_IO_TIMEOUT" });
+	assert.equal(await queued, "missing");
+});
+
 test("System exit in one call rejects every call in flight on that worker", { timeout: 5000 }, async (t) => {
 	await start(t);
 	const host = hostChannel(t);

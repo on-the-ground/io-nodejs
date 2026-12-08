@@ -185,6 +185,11 @@ parentPort.on("message", async (job) => {
 		if (activeId === job.id) vm.interrupt();
 		return;
 	}
+	if (job.type === "ping") {
+		// Answering proves that this thread is not stuck inside Io.
+		parentPort.postMessage({ pong: job.id });
+		return;
+	}
 
 	// Jobs never start while the output drain's eval runs.
 	if (draining) await draining;

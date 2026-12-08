@@ -76,6 +76,13 @@ function spawnWorker(pool, lane) {
 
 function onJobMessage(pool, slot, message) {
 	const { id, error, value, exitCode } = message;
+	if (message.pong !== undefined) {
+		if (slot.probe?.id === message.pong) {
+			clearTimeout(slot.probe.timer);
+			slot.probe = undefined;
+		}
+		return;
+	}
 	if (message.exited) {
 		recoverWorker(pool, slot, new Error(`Io VM exited with code ${exitCode}`));
 		return;
@@ -116,6 +123,7 @@ function takeJob(pool, slot, job) {
 function retireWorker(pool, slot, error) {
 	if (slot.retired) return;
 	slot.retired = true;
+	clearTimeout(slot.probe?.timer);
 	slot.rejectInit?.(error);
 	for (const job of [...slot.jobs.values()]) {
 		takeJob(pool, slot, job);
@@ -163,15 +171,50 @@ function onDeadline(pool, slot, job) {
 	job.reject(error);
 
 	// A concurrent call runs in a background coroutine, which the VM cannot interrupt.
-	// Only the caller's deadline applies: the call keeps its capacity until Io finishes it.
-	if (!job.exclusive) return;
+	// The call keeps its capacity until Io finishes it, unless the worker has to go.
+	if (!job.exclusive) {
+		onConcurrentDeadline(pool, slot);
+		return;
+	}
 
 	// Keep the worker occupied until the eval settles or the worker is replaced.
 	try {
 		slot.worker.postMessage({ type: "interrupt", id: job.id });
-		const grace = Math.min(MAX_TIMER_MS, Math.max(250, 2 * pool.workerData.timeSlice));
-		job.interruptDeadline = setTimeout(() => recoverWorker(pool, slot, error), grace);
+		job.interruptDeadline = setTimeout(() => recoverWorker(pool, slot, error), graceMs(pool));
 	} catch {
+		recoverWorker(pool, slot, error);
+	}
+}
+
+function graceMs(pool) {
+	return Math.min(MAX_TIMER_MS, Math.max(250, 2 * pool.workerData.timeSlice));
+}
+
+/**
+ * Replace the worker when it can no longer serve jobs: every slot is held by a call
+ * that already timed out, or the worker thread does not answer. The thread is
+ * blocked when Io computes without ever waiting and without a time slice, or inside
+ * a callback that a C primitive runs (such as a sortBy comparator), where a time
+ * slice cannot hand control back to JS.
+ */
+function onConcurrentDeadline(pool, slot) {
+	const jobs = [...slot.jobs.values()];
+	if (jobs.length >= pool.concurrency && jobs.every(job => job.expired)) {
+		recoverWorker(pool, slot, new Error(`Io worker replaced: all ${pool.concurrency} calls in flight timed out`));
+		return;
+	}
+	if (slot.probe) return;
+	const grace = graceMs(pool);
+	const probe = { id: ++nextJobId };
+	probe.timer = setTimeout(() => {
+		if (slot.probe === probe) {
+			recoverWorker(pool, slot, new Error(`Io worker replaced: it did not respond within ${grace} ms after a call timed out`));
+		}
+	}, grace);
+	slot.probe = probe;
+	try {
+		slot.worker.postMessage({ type: "ping", id: probe.id });
+	} catch (error) {
 		recoverWorker(pool, slot, error);
 	}
 }

@@ -16,6 +16,8 @@ export interface LoadIoOptions {
    * A timeout rejects with code ERR_IO_TIMEOUT. An exclusive job (every job when
    * `concurrency` is 1, and every `ioEval`) is interrupted. A concurrent `ioCall` is
    * only a caller deadline: it keeps running, and keeps its slot, until Io finishes it.
+   * The worker is replaced, rejecting its other calls, if it does not answer a liveness
+   * check after the deadline or if every slot is held by a timed-out call.
    * Detached coroutines can keep running if the worker is reused.
    */
   timeoutMs?: number;
