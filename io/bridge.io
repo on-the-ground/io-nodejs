@@ -13,7 +13,7 @@ Lobby __io_bridge := Object clone do(
 			r = Lobby perform(name asSymbol, args)
 			// Read r with getSlot: sending a message to a method value would run it.
 			// UTF-8: the bridge copies a wide (ucs2/ucs4) string's raw bytes as if they were UTF-8.
-			r = if(getSlot("r") isNil, "", getSlot("r") asString asUTF8)
+			r = utf8(if(getSlot("r") isNil, "", getSlot("r") asString))
 		)
 		if(e isNil, return report(done, true, r))
 		// The same text a failed eval prints: the error and its Io backtrace.
@@ -23,6 +23,8 @@ Lobby __io_bridge := Object clone do(
 			if(try(m = "Exception: " .. e error asString), m = "Exception: " .. e type))
 		report(done, false, m asUTF8)
 	)
+	// A Sequence as UTF-8; anything else as it is, so that JS can report a non-string result.
+	utf8 := method(v, if(v type == "Sequence", v asUTF8, v))
 	// Split text into UTF-8 pieces of at most `limit` bytes, at character boundaries,
 	// so that each piece crosses the JS bridge buffer on its own.
 	utf8Chunks := method(text, limit,
