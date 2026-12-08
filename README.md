@@ -84,19 +84,24 @@ and messages on that worker run during a long CPU-bound evaluation.
 ### Where Io cannot wait
 
 A coroutine can wait almost anywhere, including inside `foreach`, `while`,
-`map` and other blocks. It cannot wait while C or JS code is still on the stack
-waiting for a value from Io. There, waiting raises
+`map` and other blocks. It cannot suspend while the C or JS code that ran the
+block is still on the stack. There, a wait that has to suspend raises
 `can't wait or switch coroutines here` (from a JS callback the error currently
-reads `JS error in call`). Waiting includes `wait`, `yield`,
-awaiting a JS Promise, and using an `@` result that is not ready yet. Two cases:
+reads `JS error in call`). That includes `wait`, `yield`, awaiting a JS Promise
+(even one that JS has already resolved, until Io has seen it settle), and using
+an `@` result that is not ready yet. Awaiting a future that has already settled
+does not suspend and works. Two cases (`sortInPlace(expr)` is not one: it
+computes the keys before it sorts):
 
 - The comparator of `sortBy` and `sortInPlaceBy`. C's sort runs the block and
   needs the answer before it can continue.
-- An Io block that JS calls synchronously and whose return value it uses right
-  away: an array callback, a comparator, a `JSON.stringify` replacer. Event
-  handlers and timers are fine, because JS does not wait for their result.
+- An Io block that JS calls while an Io-to-JS call is still running: an array
+  callback, a comparator, a `JSON.stringify` replacer, and also an
+  `EventEmitter` listener that `emit()` runs during that call, even if JS
+  ignores its result. A block that JS runs later, from a timer or another
+  task, can wait.
 
-So value-returning callbacks should never wait: do the I/O first and compute
+So callbacks that C or JS runs during a call should never wait: do the I/O first and compute
 afterwards. This also applies to code that only looks synchronous. A lazy getter
 that loads on first use fails only when its cache is cold:
 
@@ -224,7 +229,11 @@ Promises time out on their own (for example with `AbortSignal.timeout`).
 
 The pool replaces a worker, rejecting the other calls in flight on it, when:
 
-- every slot is held by a call that has timed out, or
+- every slot is held by a call that has timed out,
+- a timed-out call keeps a queued job waiting for another `timeoutMs`: a later
+  call with the same `key`, or an `ioEval`, which needs an idle worker. The
+  queued job then runs on the replacement, after the timed-out call has
+  stopped, so calls with one key never overlap, or
 - the worker does not answer a liveness check within `max(250 ms, 2 × timeSlice)`
   after one of its calls timed out. That happens when Io computes without ever
   waiting and there is no `timeSlice`, or inside a callback such as a `sortBy`

@@ -33,7 +33,7 @@ export async function loadIo(wasmPath, options) {
 		workers: new Set(),
 		terminations: new Set(),
 		queue: [],
-		busyKeys: new Set(),
+		busyKeys: new Map(),
 		maxQueue,
 		timeoutMs,
 		concurrency,
@@ -130,6 +130,7 @@ function retireWorker(pool, slot, error) {
 	if (slot.retired) return;
 	slot.retired = true;
 	clearTimeout(slot.probe?.timer);
+	clearTimeout(slot.stall);
 	slot.rejectInit?.(error);
 	for (const job of [...slot.jobs.values()]) {
 		takeJob(pool, slot, job);
@@ -180,6 +181,7 @@ function onDeadline(pool, slot, job) {
 	// The call keeps its capacity until Io finishes it, unless the worker has to go.
 	if (!job.exclusive) {
 		onConcurrentDeadline(pool, slot);
+		drain(pool);
 		return;
 	}
 
@@ -242,9 +244,13 @@ function drain(pool) {
 	// cannot keep that worker busy forever. Exclusive jobs (ioEval, or every call when
 	// concurrency is 1) need an idle worker; keyed jobs need their lane's worker.
 	const reserved = new Set();
+	// Workers where a call that already timed out keeps a queued job waiting.
+	const stalled = new Set();
 	for (let i = 0; i < pool.queue.length;) {
 		const job = pool.queue[i];
 		if (job.key !== undefined && pool.busyKeys.has(job.key)) {
+			const holder = pool.busyKeys.get(job.key);
+			if (isLingering(holder)) stalled.add(holder.slot);
 			i++;
 			continue;
 		}
@@ -258,15 +264,43 @@ function drain(pool) {
 		if (job.exclusive || job.lane !== undefined) {
 			const wait = candidates.find(slot => !reserved.has(slot));
 			if (wait) reserved.add(wait);
+			if (wait && job.exclusive && [...wait.jobs.values()].some(isLingering)) stalled.add(wait);
 		}
 		i++;
+	}
+	watchStalls(pool, stalled);
+}
+
+/** A concurrent call that timed out but still runs: only Io finishing it, or the worker going, frees it. */
+function isLingering(job) {
+	return job.expired && !job.exclusive;
+}
+
+/**
+ * A timed-out call that never finishes would hold its key, or keep an ioEval from
+ * getting an idle worker, forever. When it keeps a queued job waiting for another
+ * timeoutMs, replace the worker. The queued job then runs on the replacement, after
+ * the timed-out call has stopped, so per-key order holds.
+ */
+function watchStalls(pool, stalled) {
+	for (const slot of pool.workers) {
+		if (!stalled.has(slot)) {
+			clearTimeout(slot.stall);
+			slot.stall = undefined;
+		} else if (slot.stall === undefined) {
+			slot.stall = setTimeout(() => {
+				slot.stall = undefined;
+				recoverWorker(pool, slot, new Error(`Io worker replaced: a timed-out call kept queued jobs waiting for ${pool.timeoutMs} ms`));
+			}, pool.timeoutMs);
+		}
 	}
 }
 
 function dispatch(pool, slot, job) {
+	job.slot = slot;
 	slot.jobs.set(job.id, job);
 	if (job.exclusive) slot.exclusive = true;
-	if (job.key !== undefined) pool.busyKeys.add(job.key);
+	if (job.key !== undefined) pool.busyKeys.set(job.key, job);
 	try {
 		slot.worker.postMessage(job.payload);
 		if (pool.timeoutMs > 0) job.deadline = setTimeout(() => onDeadline(pool, slot, job), pool.timeoutMs);

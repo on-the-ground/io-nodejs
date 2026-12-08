@@ -204,6 +204,37 @@ test("a responsive worker keeps its state when a call times out", { timeout: 500
 	assert.equal(await ioCall("recall"), "kept");
 });
 
+test("a timed-out call that keeps a queued job waiting is replaced after another deadline", { timeout: 5000 }, async (t) => {
+	await start(t, { timeoutMs: 300 });
+	const host = hostChannel(t);
+	const expired = ioCall("mutateAfterGate", { channel: host.name, name: "late" }, { key: "A" });
+	await host.wait("waiting late");
+	await assert.rejects(expired, { code: "ERR_IO_TIMEOUT" });
+
+	// The worker answers pings and has a free slot, so other keys still run there.
+	assert.equal(await ioCall("echo", { value: "b" }, { key: "B" }), "b");
+	const queuedAt = Date.now();
+	const sameKey = ioCall("echo", { value: "a2" }, { key: "A" });
+	const evaluation = ioEval("2 + 2");
+	assert.ok(await pendingAfter(sameKey, 150));
+	assert.ok(await pendingAfter(evaluation, 0));
+
+	// The replacement stops the timed-out call before the queued jobs run.
+	assert.equal(await sameKey, "a2");
+	assert.deepEqual(await evaluation, { status: 0, output: "4" });
+	assert.ok(Date.now() - queuedAt >= 250);
+	host.release("late");
+	await new Promise(resolve => setTimeout(resolve, 50));
+	assert.deepEqual(await ioEval("Lobby hasLocalSlot(\"lateMutation\")"), { status: 0, output: "false" });
+});
+
+test("a CPU loop that outlives its deadline does not keep ioEval waiting", { timeout: 5000 }, async (t) => {
+	await start(t, { timeoutMs: 300, timeSlice: 20 });
+	const spinning = ioCall("spin");
+	await assert.rejects(spinning, { code: "ERR_IO_TIMEOUT" });
+	assert.deepEqual(await ioEval("2 + 2"), { status: 0, output: "4" });
+});
+
 test("a worker whose slots are all held by timed-out calls is replaced", { timeout: 5000 }, async (t) => {
 	await start(t, { timeoutMs: 300 });
 	assert.equal(await ioCall("remember", { value: "old" }), "ok");
