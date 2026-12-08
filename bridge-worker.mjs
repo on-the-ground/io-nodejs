@@ -4,7 +4,7 @@ import { Io } from "@iolanguage/io";
 
 const CALL_SOURCE = await readFile(new URL("./io/call.io", import.meta.url), "utf8");
 const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes",
-	"__io_call_error", "__io_call_failed", "__io_call_failure"];
+	"__io_call_error", "__io_call_error_count", "__io_call_failed", "__io_call_failure"];
 
 const EXIT_POLL_MS = 25;
 // The C output buffer is only cleared when an eval starts. Workers that only run
@@ -157,9 +157,10 @@ async function callLobby(method, args) {
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
 		if (vm.lobby.getSlot("__io_call_failed") === true) {
-			// Printed by a second eval: the error has no size limit there.
-			const failure = await vm.eval('Lobby __io_call_error print; nil');
-			const message = failure.status === 0 ? failure.output : "Exception: Io call failed and its error could not be printed";
+			// The error arrives in pieces that each fit the bridge buffer, so it is never cut.
+			const count = vm.lobby.getSlot("__io_call_error_count");
+			let message = "";
+			for (let i = 0; i < count; i++) message += bridge.errorChunk(i);
 			if (result.output) writeOutput(result.output);
 			throw new Error(message.trim());
 		}

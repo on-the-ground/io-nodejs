@@ -224,3 +224,33 @@ test("a failed call's full error text reaches the caller in every mode", { timeo
 	stdout.restore();
 	assert.equal(stdout.text, "");
 });
+
+test("a failed call's error does not go through methods the application overrides for output", { timeout: 10000 }, async (t) => {
+	for (const concurrency of [1, 2]) {
+		const pool = await load(t, { workers: 1, concurrency });
+		await pool.eval('Sequence print = method(nil); Sequence println = method(nil); Lobby fail := method(args, Exception raise("original failure"))');
+		await assert.rejects(pool.call("fail"), error => /^Exception: original failure\n/.test(error.message), `concurrency ${concurrency}`);
+	}
+});
+
+test("non-ASCII results and errors cross the bridge as UTF-8 in both modes", { timeout: 10000 }, async (t) => {
+	const file = await ioFile(t, [
+		'Lobby ret := method(args, "é한😀")',
+		'Lobby fail := method(args, Exception raise("é한😀 failure"))',
+		'Lobby failWide := method(args, Exception raise("한" repeated(50000) .. "😀" repeated(20000)))',
+	].join("\n"));
+	const wide = "한".repeat(50000) + "😀".repeat(20000);
+	for (const concurrency of [1, 2]) {
+		const pool = await load(t, { workers: 1, concurrency, ioFiles: [file] });
+		assert.equal(await pool.call("ret"), "é한😀");
+		await assert.rejects(pool.call("fail"), error => error.message.startsWith("Exception: é한😀 failure\n"));
+		const error = await pool.call("failWide").then(() => assert.fail("the call resolved"), e => e);
+		assert.ok(!error.message.includes("�"), `a character was split at concurrency ${concurrency}`);
+		if (concurrency === 1) {
+			// 230 KB of UTF-8 arrives whole, in pieces cut at character boundaries.
+			assert.equal(error.message.split("\n")[0], `Exception: ${wide}`);
+		} else {
+			assert.match(error.message, /^Exception: 한+\n\.\.\. \(Io error truncated: \d+ bytes could not be sent to JS/);
+		}
+	}
+});

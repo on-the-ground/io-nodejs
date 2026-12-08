@@ -185,7 +185,10 @@ represented as an empty string. What the call prints goes to
 succeeds or fails, with any `concurrency`. On failure, the rejected Promise
 carries only the Io exception and its backtrace, in full with `concurrency: 1`.
 Above 1 the error crosses the 64 KiB JS bridge buffer; one that does not fit
-is cut to its first 1024 characters, followed by a note giving its size.
+is cut to its first 1 KiB of UTF-8, at a character boundary, followed by a note
+giving its size. Results and errors cross as UTF-8, so non-ASCII text arrives
+intact. Neither goes through Io methods an application may override for output,
+such as `Sequence print`.
 
 The method name and args are copied into the VM through a 64 KiB JS bridge
 buffer, and so is the result. If they do not fit, the call rejects with a

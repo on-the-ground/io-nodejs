@@ -77,7 +77,7 @@ export declare class IoPool {
    * What the call prints goes to `onOutput` before the call settles, also when it
    * fails. An Io exception rejects the promise with only the error and its Io
    * backtrace: in full with `concurrency: 1`; above 1, an error that does not fit the
-   * 64 KiB bridge buffer is cut to 1024 characters with a note giving its size.
+   * 64 KiB bridge buffer is cut to its first 1 KiB of UTF-8 with a note giving its size.
    *
    * The method name and args, and the result, each cross a 64 KiB JS bridge buffer.
    * Larger values reject with a RangeError whose code is ERR_IO_ARGS_TOO_LARGE or
