@@ -4,7 +4,8 @@ Embed the [Io language](https://iolanguage.org/) in Node.js. This bridge uses th
 WASM runtime and JavaScript bindings from [`@iolanguage/io`](https://www.npmjs.com/package/@iolanguage/io).
 Each Node worker owns an independent Io VM. Public jobs queue in the pool. By
 default each worker runs one public job at a time; with `concurrency` it can run
-several `ioCall` jobs at once as separate Io coroutines.
+several calls at once as separate Io coroutines. Each `IoPool` is independent, so
+a process can run several pools with different files and options.
 
 ## Installation
 
@@ -18,21 +19,21 @@ Requires Node.js 18 or newer. The upstream dependency provides the default
 ## Usage
 
 ```js
-import { loadIo, ioCall, ioEval, closeIo } from '@on-the-ground/io-nodejs';
+import { IoPool } from '@on-the-ground/io-nodejs';
 
-await loadIo({
+const io = await IoPool.load({
     workers: 4,
     ioFiles: ['./domain.io'],
     timeSlice: 20,
 });
 
 try {
-    const greeting = await ioCall('greet', { name: 'Ada' });
+    const greeting = await io.call('greet', { name: 'Ada' });
     console.log(greeting); // Hello, Ada
-    const { status, output } = await ioEval('2 + 2');
+    const { status, output } = await io.eval('2 + 2');
     console.log(status, output); // 0 4
 } finally {
-    await closeIo();
+    await io.dispose();
 }
 ```
 
@@ -49,7 +50,7 @@ with a structured argument object:
 ```js
 app.post('/orders', async (req, res, next) => {
     try {
-        const result = await ioCall('placeOrder', req.body);
+        const result = await io.call('placeOrder', req.body);
         res.json(JSON.parse(result));
     } catch (error) {
         next(error);
@@ -75,7 +76,7 @@ result := Worker @compute(21)
 result + 1 // waits for the actor if needed, then returns 43
 ```
 
-Each worker has its own Lobby and actor queues. A public `ioCall` or `ioEval`
+Each worker has its own Lobby and actor queues. A `call` or `eval`
 stays on one worker until it finishes. Calls may go to different workers, so
 load definitions in each VM with `ioFiles` and pass request state as arguments.
 JS interop runs in the Io worker's JS context. Set `timeSlice` to let JS timers
@@ -120,13 +121,13 @@ worker thread until the worker is replaced (see [Deadlines](#deadlines)).
 ### Several calls per worker
 
 By default (`concurrency: 1`) a worker runs one public job at a time. With
-`concurrency: N`, a worker runs up to N `ioCall` jobs at once, each in its own Io
+`concurrency: N`, a worker runs up to N calls at once, each in its own Io
 coroutine. While one call awaits a JS Promise (a database query, an HTTP
 request), the others keep running in the same VM, so an I/O-bound service needs
 fewer workers.
 
 ```js
-await loadIo({ workers: 2, concurrency: 16, ioFiles: ['./domain.io'] });
+const io = await IoPool.load({ workers: 2, concurrency: 16, ioFiles: ['./domain.io'] });
 ```
 
 Overlapping calls interleave at every `await`, so a call that reads Lobby state,
@@ -134,7 +135,7 @@ awaits, and writes it back can lose another call's update. Calls that share
 VM-local state should pass a `key`:
 
 ```js
-await ioCall('addToCart', { userId, sku }, { key: `cart:${userId}` });
+await io.call('addToCart', { userId, sku }, { key: `cart:${userId}` });
 ```
 
 Jobs with the same key always go to the same worker and run one at a time, in
@@ -143,34 +144,35 @@ guarantee about which VM's state they see. Keys pin jobs with `concurrency: 1` a
 well. If a worker is replaced after a crash or VM exit, its keys move to the
 replacement, which starts with fresh state.
 
-`ioEval` always runs alone on its worker: it waits until the calls in flight there
+`eval` always runs alone on its worker: it waits until the calls in flight there
 finish, and later jobs for that worker wait for it. Its `output` therefore never
 contains the output of a concurrent call, though output from detached coroutines
-can still appear. Concurrent calls print to worker stdout as they run, including
-output printed before a failure. The VM only clears its output buffer when an
+can still appear. Concurrent calls print as they run, including output printed
+before a failure (see [`onOutput`](#onoutputlistener---void)). The VM only clears its output buffer when an
 evaluation starts, so a worker that runs nothing but concurrent calls runs an
 empty evaluation once about 64 KiB of output has been printed. Jobs sent to it
 meanwhile wait for that evaluation to finish.
 
 ## API
 
-### `loadIo([wasmPath], [options])`
+### `IoPool.load([options]): Promise<IoPool>`
 
-Run once before submitting jobs. Pass an options object as the first argument
-to use the bundled WASM, or pass a filesystem path to a WASM build that
-supports the upstream scheduler. A failed initialization cleans up all workers
-created for that load.
+Starts the workers and resolves once every worker has loaded its VM and
+`ioFiles`. A failed load cleans up all workers it created. Pools do not share
+workers, queues, options or output listeners, and disposing one leaves the
+others running.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `wasm` | bundled | Filesystem path or `file:` URL of a WASM build that supports the upstream scheduler. |
 | `workers` | `2` | Number of independent worker VMs. |
 | `maxQueue` | `1000` | Maximum number of jobs waiting for a worker. Excess submissions reject. |
 | `ioFiles` | `[]` | Paths to Io source files loaded in order on every worker. |
 | `timeSlice` | `0` | Maximum uninterrupted evaluation time per scheduler slice, in ms. Zero disables time slicing. |
 | `timeoutMs` | `0` | Deadline after dispatch, in ms. Zero disables the deadline. See [Deadlines](#deadlines). |
-| `concurrency` | `1` | Maximum `ioCall` jobs in flight per worker. See [Several calls per worker](#several-calls-per-worker). |
+| `concurrency` | `1` | Maximum calls in flight per worker. See [Several calls per worker](#several-calls-per-worker). |
 
-### `ioCall(method, args = {}, { key } = {}): Promise<string>`
+### `call(method, args = {}, { key } = {}): Promise<string>`
 
 Calls a method defined directly on Lobby with one Io Map argument. Pass a
 JavaScript object or Map and read fields in Io with `args at("key")`. Keep
@@ -178,10 +180,15 @@ method names fixed in application code, or use an explicit allowlist when
 routing user input to methods.
 
 The result is the Io string representation of the final value, with `nil`
-represented as an empty string. On success, the evaluation's printed output
-goes to worker stdout. On failure, the caller receives the error and its Io
-backtrace through the rejected Promise. Output from detached coroutines can
-still reach worker stdout independently.
+represented as an empty string. What the call prints goes to
+[`onOutput`](#onoutputlistener---void) before the call settles, whether it
+succeeds or fails, with any `concurrency`. On failure, the rejected Promise
+carries only the Io exception and its backtrace, in full with `concurrency: 1`.
+Above 1 the error crosses the 64 KiB JS bridge buffer; one that does not fit
+is cut to its first 1 KiB of UTF-8, at a character boundary, followed by a note
+giving its size. Results and errors cross as UTF-8, so non-ASCII text arrives
+intact. Neither goes through Io methods an application may override for output,
+such as `Sequence print`.
 
 The method name and args are copied into the VM through a 64 KiB JS bridge
 buffer, and so is the result. If they do not fit, the call rejects with a
@@ -189,7 +196,7 @@ buffer, and so is the result. If they do not fit, the call rejects with a
 `ERR_IO_RESULT_TOO_LARGE` (the method ran). Pass large data by reference, for
 example a key that the Io method uses to load it.
 
-### `ioEval(code, { key } = {}): Promise<{ status, output }>`
+### `eval(code, { key } = {}): Promise<{ status, output }>`
 
 Evaluates Io source on a worker that has no other job in flight. Status `0` means success, `1` is an Io exception, and `-1`
 means the VM could not run the evaluation, for example when the source is longer
@@ -197,10 +204,41 @@ than 65535 bytes. The output strips a leading REPL
 marker and one trailing newline. It can contain output from other coroutines
 in that VM while the evaluation is active.
 
-### `closeIo(): Promise<void>`
+### `onOutput(listener): () => void`
 
-Terminates the workers and rejects all queued and in-flight jobs. A subsequent
-`loadIo` starts with fresh VMs and a fresh queue.
+Receives what Io prints outside `eval`, on any worker of the pool: output of
+calls, timers, detached coroutines and actors. While at least one listener is
+subscribed, that output goes to the listeners instead of `process.stdout`;
+with none, it is written to `process.stdout`. Returns a function that
+unsubscribes. Output that JS code in a worker writes itself (`console.log`)
+does not pass through here.
+
+Listeners are called in order and are not awaited. A listener that throws, or
+returns a Promise that rejects, does not stop the other listeners, the call, or
+the pool. Its error, whatever value was thrown, is reported with
+`process.emitWarning` as an `IoOutputListenerWarning` with code
+`ERR_IO_OUTPUT_LISTENER`, and the thrown value as its `cause`.
+
+```js
+const unsubscribe = io.onOutput(text => logger.info(text.trimEnd()));
+```
+
+### `dispose(): Promise<void>`
+
+Terminates the pool's workers and rejects its queued and in-flight jobs. Safe
+to call repeatedly. Later `call` and `eval` reject; load a new pool to start
+again.
+
+### `loadIo`, `ioCall`, `ioEval`, `closeIo` (deprecated)
+
+The module-level functions from 1.1 still work and will be removed in 2.0. They
+drive one default pool, which can run next to `IoPool` instances:
+`loadIo([wasmPath], [options])` loads it (and throws if it is already loaded),
+`ioCall` and `ioEval` submit to it, and `closeIo()` disposes it so that
+`loadIo` can load it again. Its output always goes to `process.stdout`. As in
+1.1, when a call fails with `concurrency: 1`, what it printed is put in the
+error message instead of on `process.stdout`, and the message is the same text
+1.1 gave.
 
 ### Deadlines
 
@@ -210,13 +248,11 @@ settles. If the worker cannot receive the interrupt or the evaluation has not
 settled after `max(250 ms, 2 × timeSlice)` (capped at Node's timer limit), the pool
 replaces the worker. A replacement starts with fresh state and reloads its
 `ioFiles`. If a replacement fails to start, the remaining workers continue
-serving jobs. To recreate the full pool, await `closeIo()` before calling
-`loadIo()` again.
+serving jobs. To recreate the full pool, await `dispose()` and load a new one.
 
 A foreground interrupt leaves detached Io coroutines running on a reused VM.
 Those coroutines can still perform effects or mutate the worker's state.
-When the entire VM must be discarded, call `closeIo()` and await a fresh
-`loadIo()`.
+When the entire VM must be discarded, dispose the pool and load a new one.
 
 With `concurrency` above 1, a call runs in a background coroutine, which the VM
 cannot interrupt. The deadline then applies to the caller only: the call is
@@ -231,7 +267,7 @@ The pool replaces a worker, rejecting the other calls in flight on it, when:
 
 - every slot is held by a call that has timed out,
 - a timed-out call keeps a queued job waiting for another `timeoutMs`: a later
-  call with the same `key`, or an `ioEval`, which needs an idle worker. The
+  call with the same `key`, or an `eval`, which needs an idle worker. The
   queued job then runs on the replacement, after the timed-out call has
   stopped, so calls with one key never overlap, or
 - the worker does not answer a liveness check within `max(250 ms, 2 × timeSlice)`
@@ -250,8 +286,23 @@ and new ones, reject with code `ERR_IO_WORKER_STOPPING` until it does. With
 `timeoutMs: 0` there are no deadlines, so none of this applies.
 
 If a VM exits (`System exit`) or its worker crashes, every job in flight on that
-worker is rejected and the worker is replaced. `closeIo()` rejects every job in
+worker is rejected and the worker is replaced. `dispose()` rejects every job in
 flight and queued.
+
+## Migrating from `loadIo`
+
+| 1.1 | Now |
+| --- | --- |
+| `await loadIo(options)` | `const io = await IoPool.load(options)` |
+| `await loadIo(path, options)` | `IoPool.load({ ...options, wasm: path })` |
+| `ioCall(method, args, { key })` | `io.call(method, args, { key })` |
+| `ioEval(code, { key })` | `io.eval(code, { key })` |
+| `closeIo()` | `io.dispose()` |
+| output on `process.stdout` | `io.onOutput(listener)`, or `process.stdout` with no listener |
+
+Pass the pool to the code that uses it instead of relying on module state.
+Upstream `@iolanguage/io` made the same move in 2026.11.20, when it replaced its
+global `loadIo()` and `ioEval()` with `Io.load()` instances.
 
 ## Migrating from 0.3
 
@@ -260,11 +311,11 @@ flight and queued.
 - Remove the old yielding helper from `ioFiles`. Use `timeSlice` for responsiveness
   during CPU-bound evaluations.
 - Define callable methods directly on Lobby. Await JS Promises inside those
-  methods before returning their values to `ioCall`. A returned Future is
+  methods before returning their values to `call`. A returned Future is
   rendered as text by the bridge.
-- Return data from the Lobby method used by `ioCall`. Use `println` for diagnostics.
+- Return data from the Lobby method used by `call`. Use `println` for diagnostics.
   An uncaught exception after an `await` rejects the call.
-- Await `closeIo()` before restarting the pool. Outstanding jobs reject when it
+- Await `dispose()` before starting a replacement pool. Outstanding jobs reject when it
   closes.
 
 ## Tests
@@ -284,7 +335,7 @@ Nested plain JS objects are accessible through the JS bridge, for example
 worker's JS context become Io Futures. Arguments submitted to the pool also
 have to cross Node's worker message boundary, so pass worker-cloneable data.
 Values copied by the bridge share one 64 KiB buffer per crossing (see
-[`ioCall`](#iocallmethod-args----key----promisestring)).
+[`call`](#callmethod-args----key----promisestring)).
 
 ## License
 

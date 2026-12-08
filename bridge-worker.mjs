@@ -3,7 +3,8 @@ import { parentPort, workerData } from "node:worker_threads";
 import { Io } from "@iolanguage/io";
 
 const CALL_SOURCE = await readFile(new URL("./io/call.io", import.meta.url), "utf8");
-const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes"];
+const CALL_SLOTS = ["__io_call_method", "__io_call_args", "__io_call_result", "__io_call_result_bytes",
+	"__io_call_error", "__io_call_error_count", "__io_call_failed", "__io_call_failure"];
 
 const EXIT_POLL_MS = 25;
 // The C output buffer is only cleared when an eval starts. Workers that only run
@@ -23,12 +24,14 @@ async function compileWasm(path) {
 	return wasm;
 }
 
-const { wasmPath, ioFiles, timeSlice } = workerData;
+const { wasmPath, ioFiles, timeSlice, failedOutputInError } = workerData;
 const vm = await Io.load({
 	wasm: wasmPath === undefined ? undefined : await compileWasm(wasmPath),
 	timeSlice,
 });
-const writeOutput = (output) => process.stdout.write(output);
+// Output goes to the main thread, which hands it to the pool's onOutput listeners
+// or writes it to process.stdout. It is posted before the job's result.
+const writeOutput = (output) => parentPort.postMessage({ output });
 
 try {
 	for (const file of ioFiles) {
@@ -69,6 +72,8 @@ globalThis[Symbol.for("@on-the-ground/io-nodejs/outputBufferLength")] = () => vm
 // Same method check and result conversion as CALL_SOURCE. Not a Block, so ioCall cannot reach it.
 const setup = await vm.eval(await readFile(new URL("./io/bridge.io", import.meta.url), "utf8"));
 if (setup.status !== 0) throw new Error(`Failed to set up Io call bridge: ${setup.output.trim()}`);
+// The default pool keeps 1.1's failed serial calls: the printed output is part of the error.
+if (failedOutputInError) vm.lobby.__io_call_rethrow = true;
 const bridge = vm.lobby.__io_bridge();
 const spawned = new Set();
 let exitPoll;
@@ -119,7 +124,10 @@ function finishSpawned(id, response) {
 		reportExit();
 		return;
 	}
-	parentPort.postMessage({ id, ...response, exitCode: null });
+	// `done` runs inside the VM's scheduler tick, and the VM hands over what the call
+	// printed only when that tick ends. Post the result after it, so that the call's
+	// output reaches the main thread first.
+	queueMicrotask(() => parentPort.postMessage({ id, ...response, exitCode: null }));
 }
 
 function spawnCall(job) {
@@ -148,6 +156,14 @@ async function callLobby(method, args) {
 		});
 		const result = await vm.eval(CALL_SOURCE);
 		if (result.status !== 0) throw new Error(result.output.trim());
+		if (vm.lobby.getSlot("__io_call_failed") === true) {
+			// The error arrives in pieces that each fit the bridge buffer, so it is never cut.
+			const count = vm.lobby.getSlot("__io_call_error_count");
+			let message = "";
+			for (let i = 0; i < count; i++) message += bridge.errorChunk(i);
+			if (result.output) writeOutput(result.output);
+			throw new Error(message.trim());
+		}
 		const value = vm.lobby.getSlot("__io_call_result");
 		if (typeof value !== "string") {
 			// The bridge reads a value that does not fit its buffer as null.
