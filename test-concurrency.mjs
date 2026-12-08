@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadIo, ioCall, ioEval, closeIo } from "./bridge.mjs";
@@ -233,6 +236,41 @@ test("a CPU loop that outlives its deadline does not keep ioEval waiting", { tim
 	const spinning = ioCall("spin");
 	await assert.rejects(spinning, { code: "ERR_IO_TIMEOUT" });
 	assert.deepEqual(await ioEval("2 + 2"), { status: 0, output: "4" });
+});
+
+/** A child process that writes the time it finishes, so a test can see when the host call ended. */
+function hostWork(ms) {
+	const file = join(mkdtempSync(join(tmpdir(), "io-host-")), "finished");
+	const script = `setTimeout(() => require("fs").writeFileSync(${JSON.stringify(file)}, String(Date.now())), ${ms})`;
+	return { script, finishedAt: () => Number(readFileSync(file, "utf8")) };
+}
+
+test("a same-key call waits until the replaced worker has exited", { timeout: 8000 }, async (t) => {
+	// Deadline at 500 ms, no answer to the ping, replacement at about 750 ms.
+	await start(t, { timeoutMs: 500, timeSlice: 20 });
+	const work = hostWork(1000);
+	await assert.rejects(ioCall("blockHost", { script: work.script }, { key: "A" }), { code: "ERR_IO_TIMEOUT" });
+	const next = ioCall("echo", { value: "next" }, { key: "A" });
+	assert.equal(await next, "next");
+	// The host call had finished before the next call was answered.
+	assert.ok(work.finishedAt() <= Date.now());
+});
+
+test("keyed calls are rejected while a replaced worker outlasts the recovery bound", { timeout: 10000 }, async (t) => {
+	await start(t, { timeoutMs: 500, timeSlice: 20 });
+	const work = hostWork(2500);
+	await assert.rejects(ioCall("blockHost", { script: work.script }, { key: "A" }), { code: "ERR_IO_TIMEOUT" });
+	const queued = ioCall("echo", { value: "queued" }, { key: "A" });
+	// After the replacement at about 750 ms, it serves unkeyed calls while the old
+	// worker is still blocked.
+	await new Promise(resolve => setTimeout(resolve, 400));
+	assert.equal(await ioCall("echo", { value: "unkeyed" }), "unkeyed");
+	await assert.rejects(queued, { code: "ERR_IO_WORKER_STOPPING" });
+	await assert.rejects(ioCall("echo", { value: "new" }, { key: "A" }), { code: "ERR_IO_WORKER_STOPPING" });
+	// Once the old worker exits, the key works again.
+	await new Promise(resolve => setTimeout(resolve, 2500 - 1250 + 300));
+	assert.ok(work.finishedAt() > 0);
+	assert.equal(await ioCall("echo", { value: "later" }, { key: "A" }), "later");
 });
 
 test("a worker whose slots are all held by timed-out calls is replaced", { timeout: 5000 }, async (t) => {

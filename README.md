@@ -239,7 +239,14 @@ The pool replaces a worker, rejecting the other calls in flight on it, when:
   waiting and there is no `timeSlice`, or inside a callback such as a `sortBy`
   comparator, where a time slice cannot return control to JS.
 
-A worker that still answers and has free slots keeps its state. With
+A worker that still answers and has free slots keeps its state.
+
+Terminating a worker stops Io but cannot cut short a synchronous host call
+that is still running on its thread, such as `child_process.spawnSync`. The
+replacement serves unkeyed jobs at once, but jobs with a `key` of that worker
+wait until the old worker has exited, so calls with one key never overlap. If
+it has not exited within `max(timeoutMs, 250 ms, 2 × timeSlice)`, those jobs,
+and new ones, reject with code `ERR_IO_WORKER_STOPPING` until it does. With
 `timeoutMs: 0` there are no deadlines, so none of this applies.
 
 If a VM exits (`System exit`) or its worker crashes, every job in flight on that

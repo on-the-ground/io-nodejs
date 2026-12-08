@@ -34,6 +34,8 @@ export async function loadIo(wasmPath, options) {
 		terminations: new Set(),
 		queue: [],
 		busyKeys: new Map(),
+		// Lanes whose replaced worker has not exited yet: lane -> { pending, expired, timer }.
+		stopping: new Map(),
 		maxQueue,
 		timeoutMs,
 		concurrency,
@@ -144,14 +146,67 @@ function retireWorker(pool, slot, error) {
 		() => pool.terminations.delete(termination),
 		() => pool.terminations.delete(termination),
 	);
+	return termination;
 }
 
 function recoverWorker(pool, slot, error) {
 	if (slot.retired) return;
 	const replace = slot.ready && pool.ready && !pool.closing;
-	retireWorker(pool, slot, error);
+	const termination = retireWorker(pool, slot, error);
 	if (replace) {
+		holdLane(pool, slot.lane, termination);
 		spawnWorker(pool, slot.lane).catch(startupError => loseLane(pool, slot.lane, startupError));
+	}
+}
+
+/**
+ * Terminating a worker stops Io, but not a synchronous host call that is still
+ * running on that thread (such as `child_process.spawnSync`). Until the old worker
+ * has exited, keyed jobs of its lane wait, so that calls with one key never overlap.
+ * The replacement serves unkeyed jobs meanwhile. If the old worker has not exited
+ * within the recovery bound, the lane's queued and new keyed jobs are rejected
+ * until it does.
+ */
+function holdLane(pool, lane, termination) {
+	let hold = pool.stopping.get(lane);
+	if (!hold) {
+		hold = { pending: 0, expired: false };
+		const bound = recoveryMs(pool);
+		hold.timer = setTimeout(() => {
+			if (pool.closing || pool.stopping.get(lane) !== hold) return;
+			hold.expired = true;
+			rejectLaneJobs(pool, lane, stoppingError(bound));
+			drain(pool);
+		}, bound);
+		pool.stopping.set(lane, hold);
+	}
+	hold.pending++;
+	const release = () => {
+		if (--hold.pending > 0) return;
+		clearTimeout(hold.timer);
+		if (pool.stopping.get(lane) === hold) pool.stopping.delete(lane);
+		drain(pool);
+	};
+	termination.then(release, release);
+}
+
+function recoveryMs(pool) {
+	return Math.max(pool.timeoutMs, graceMs(pool));
+}
+
+function stoppingError(bound) {
+	const error = new Error(`The Io worker for this key is still stopping after ${bound} ms: a replaced worker has not exited`);
+	error.code = "ERR_IO_WORKER_STOPPING";
+	return error;
+}
+
+function rejectLaneJobs(pool, lane, error) {
+	for (let i = pool.queue.length - 1; i >= 0; i--) {
+		const job = pool.queue[i];
+		if (job.lane === lane) {
+			pool.queue.splice(i, 1);
+			job.reject(error);
+		}
 	}
 }
 
@@ -248,6 +303,12 @@ function drain(pool) {
 	const stalled = new Set();
 	for (let i = 0; i < pool.queue.length;) {
 		const job = pool.queue[i];
+		// A keyed job whose lane's previous worker is still stopping waits without
+		// reserving the replacement, which unkeyed jobs can use meanwhile.
+		if (job.lane !== undefined && pool.stopping.has(job.lane)) {
+			i++;
+			continue;
+		}
 		if (job.key !== undefined && pool.busyKeys.has(job.key)) {
 			const holder = pool.busyKeys.get(job.key);
 			if (isLingering(holder)) stalled.add(holder.slot);
@@ -340,6 +401,9 @@ function enqueue(payload, { key, exclusive }) {
 	if (lane !== undefined && pool.lanes[lane] === null) {
 		return Promise.reject(new Error(`The Io worker for key ${JSON.stringify(key)} could not be restarted.`));
 	}
+	if (lane !== undefined && pool.stopping.get(lane)?.expired) {
+		return Promise.reject(stoppingError(recoveryMs(pool)));
+	}
 	if (pool.queue.length >= pool.maxQueue) {
 		return Promise.reject(new Error(`Queue full (max ${pool.maxQueue})`));
 	}
@@ -359,6 +423,7 @@ function stopPool(pool, error) {
 	if (!pool.closing) {
 		pool.closing = Promise.resolve().then(async () => {
 			rejectQueuedJobs(pool, error);
+			for (const hold of pool.stopping.values()) clearTimeout(hold.timer);
 			for (const slot of pool.workers) retireWorker(pool, slot, error);
 			await Promise.allSettled(pool.terminations);
 			if (currentPool === pool) currentPool = undefined;

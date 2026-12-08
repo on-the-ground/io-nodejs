@@ -87,6 +87,9 @@ Lobby serializedArgs := method(args,
 Lobby neverSettles := method(args, jsfunction("return new Promise(() => {})") call await)
 Lobby timeoutWithDetached := method(args, leaveDetached(args); neverSettles(args))
 Lobby spin := method(args, loop(nil))
+# Blocks the worker thread in a synchronous host call that terminate() cannot cut short.
+Lobby blockHost := method(args,
+    jsfunction("process.getBuiltinModule('node:child_process').spawnSync(process.execPath, ['-e', arguments[0]]); return 1") call(args at("script")))
 
 Lobby tickDuringEval := method(args,
     jsfunction("globalThis.tickCount = 0; globalThis.tickTimer = setInterval(() => tickCount++, 1)") call

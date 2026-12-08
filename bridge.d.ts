@@ -19,7 +19,9 @@ export interface LoadIoOptions {
    * The worker is replaced, rejecting its other calls, if it does not answer a liveness
    * check after the deadline, if every slot is held by a timed-out call, or if a
    * timed-out call keeps a queued job (same `key`, or an `ioEval`) waiting for another
-   * `timeoutMs`.
+   * `timeoutMs`. Calls with a `key` of a replaced worker wait until it has exited (a
+   * synchronous host call can outlive terminate()), and reject with code
+   * ERR_IO_WORKER_STOPPING if that takes longer than max(timeoutMs, 250, 2 × timeSlice).
    * Detached coroutines can keep running if the worker is reused.
    */
   timeoutMs?: number;
