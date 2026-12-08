@@ -1,21 +1,92 @@
 import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
 
 const WORKER_SCRIPT = new URL("./bridge-worker.mjs", import.meta.url);
 const MAX_TIMER_MS = 2_147_483_647;
+const CREATE = Symbol("IoPool");
+// The pool that loadIo() started, for the module-level functions.
 let currentPool;
 let nextJobId = 0;
 
-/** Initialize the worker pool. The default WASM is bundled with @iolanguage/io. */
+/**
+ * A pool of worker threads, each with its own Io VM. Create one with
+ * `IoPool.load()`. Pools are independent: each has its own workers, queue,
+ * options and output listeners.
+ */
+export class IoPool {
+	#pool;
+
+	constructor(token, pool) {
+		if (token !== CREATE) throw new TypeError("Use IoPool.load() to create an Io worker pool");
+		this.#pool = pool;
+	}
+
+	/** Start the workers and resolve once every worker has loaded its VM and ioFiles. */
+	static async load(options) {
+		const pool = createPool(options);
+		const instance = new IoPool(CREATE, pool);
+		await startPool(pool);
+		return instance;
+	}
+
+	/** Evaluate Io source on a worker that has no other job in flight. */
+	eval(code, options) {
+		return evalJob(this.#pool, code, options);
+	}
+
+	/** Call a Lobby method with one Map argument and return its result as text. */
+	call(method, args, options) {
+		return callJob(this.#pool, method, args, options);
+	}
+
+	/**
+	 * Receive output that Io prints outside `eval`: from calls, timers, detached
+	 * coroutines and actors. While any listener is subscribed, that output goes to
+	 * the listeners instead of process.stdout. Returns a function that unsubscribes.
+	 */
+	onOutput(listener) {
+		if (typeof listener !== "function") throw new TypeError("Io output listener must be a function");
+		const entry = { listener };
+		this.#pool.outputListeners.add(entry);
+		return () => { this.#pool.outputListeners.delete(entry); };
+	}
+
+	/** Stop the workers and reject all queued and in-flight jobs. Safe to call repeatedly. */
+	dispose() {
+		return stopPool(this.#pool, new Error("Io worker pool closed"));
+	}
+}
+
+/**
+ * Initialize the default pool used by `ioCall`, `ioEval` and `closeIo`.
+ * @deprecated Use `IoPool.load()`.
+ */
 export async function loadIo(wasmPath, options) {
 	if (wasmPath && typeof wasmPath === "object") {
 		options = wasmPath;
 		wasmPath = undefined;
 	}
-	const {
-		workers = 2, maxQueue = 1000, ioFiles = [], timeSlice = 0, timeoutMs = 0, concurrency = 1,
-	} = options ?? {};
 	if (currentPool) throw new Error("Io worker pool already initialized. Call closeIo() first.");
 	if (wasmPath !== undefined && typeof wasmPath !== "string") throw new TypeError("wasmPath must be a filesystem path");
+	const pool = createPool(wasmPath === undefined ? options : { ...options, wasm: wasmPath });
+	currentPool = pool;
+	await startPool(pool);
+}
+
+function wasmFile(wasm) {
+	if (wasm === undefined || typeof wasm === "string") return wasm;
+	if (wasm instanceof URL && wasm.protocol === "file:") return fileURLToPath(wasm);
+	throw new TypeError("wasm must be a filesystem path or a file: URL");
+}
+
+function createPool(options) {
+	if (options !== undefined && (options === null || typeof options !== "object")) {
+		throw new TypeError("Io pool options must be an object");
+	}
+	const {
+		wasm, workers = 2, maxQueue = 1000, ioFiles = [], timeSlice = 0, timeoutMs = 0, concurrency = 1,
+	} = options ?? {};
+	const wasmPath = wasmFile(wasm);
 	if (!Number.isInteger(workers) || workers < 1) throw new RangeError("workers must be a positive integer");
 	if (!Number.isInteger(maxQueue) || maxQueue < 1) throw new RangeError("maxQueue must be a positive integer");
 	if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError("concurrency must be a positive integer");
@@ -25,7 +96,7 @@ export async function loadIo(wasmPath, options) {
 		}
 	}
 
-	const pool = {
+	return {
 		workerData: { wasmPath, ioFiles, timeSlice },
 		// lanes[i] is the worker that currently serves lane i. A replacement keeps the lane,
 		// so a key always maps to the same lane.
@@ -36,12 +107,15 @@ export async function loadIo(wasmPath, options) {
 		busyKeys: new Map(),
 		// Lanes whose replaced worker has not exited yet: lane -> { pending, expired, timer }.
 		stopping: new Map(),
+		outputListeners: new Set(),
 		maxQueue,
 		timeoutMs,
 		concurrency,
 		ready: false,
 	};
-	currentPool = pool;
+}
+
+async function startPool(pool) {
 	try {
 		await Promise.all(pool.lanes.map((_, lane) => spawnWorker(pool, lane)));
 		if (pool.closing) throw new Error("Io worker pool closed during initialization");
@@ -53,6 +127,15 @@ export async function loadIo(wasmPath, options) {
 	}
 }
 
+/** Output that Io printed outside an eval goes to the pool's listeners, or to stdout. */
+function emitOutput(pool, text) {
+	if (pool.outputListeners.size === 0) {
+		process.stdout.write(text);
+		return;
+	}
+	for (const { listener } of [...pool.outputListeners]) listener(text);
+}
+
 function spawnWorker(pool, lane) {
 	return new Promise((resolve, reject) => {
 		const worker = new Worker(WORKER_SCRIPT, { workerData: pool.workerData });
@@ -60,6 +143,11 @@ function spawnWorker(pool, lane) {
 		pool.workers.add(slot);
 		pool.lanes[lane] = slot;
 		worker.on("message", (message) => {
+			// Output printed before a worker was replaced still reaches the listeners.
+			if (message.output !== undefined) {
+				emitOutput(pool, message.output);
+				return;
+			}
 			if (slot.retired) return;
 			if (message.ready) {
 				slot.ready = true;
@@ -391,12 +479,10 @@ function readKey(options) {
 	throw new TypeError("Io job key must be a string or a finite number");
 }
 
-function enqueue(payload, { key, exclusive }) {
-	const pool = currentPool;
+function enqueue(pool, payload, { key, exclusive }) {
 	if (!pool) return Promise.reject(new Error("Call loadIo() to initialize the Io worker pool."));
-	if (pool.closing || pool.workers.size === 0) {
-		return Promise.reject(new Error("Io worker pool is unavailable. Await closeIo() before calling loadIo() again."));
-	}
+	if (pool.closing) return Promise.reject(new Error("Io worker pool is closed."));
+	if (pool.workers.size === 0) return Promise.reject(new Error("Io worker pool has no running workers."));
 	const lane = key === undefined ? undefined : laneOf(key, pool.lanes.length);
 	if (lane !== undefined && pool.lanes[lane] === null) {
 		return Promise.reject(new Error(`The Io worker for key ${JSON.stringify(key)} could not be restarted.`));
@@ -432,13 +518,7 @@ function stopPool(pool, error) {
 	return pool.closing;
 }
 
-/** Stop the pool and reject all queued and in-flight jobs. */
-export async function closeIo() {
-	if (currentPool) await stopPool(currentPool, new Error("Io worker pool closed"));
-}
-
-/** Call a Lobby method with one Map argument and return its result as text. */
-export function ioCall(method, args = {}, options) {
+function callJob(pool, method, args = {}, options) {
 	if (typeof method !== "string") return Promise.reject(new TypeError("Io method must be a string"));
 	if (args === null || typeof args !== "object" || Array.isArray(args)) {
 		return Promise.reject(new TypeError("Io call args must be an object or Map"));
@@ -451,17 +531,40 @@ export function ioCall(method, args = {}, options) {
 	}
 	// With concurrency 1 a call runs as the worker's only eval, as before. Above 1 it runs
 	// in its own coroutine next to the worker's other calls.
-	const concurrent = (currentPool?.concurrency ?? 1) > 1;
-	return enqueue({ type: concurrent ? "spawn" : "call", method, args }, { key, exclusive: !concurrent });
+	const concurrent = (pool?.concurrency ?? 1) > 1;
+	return enqueue(pool, { type: concurrent ? "spawn" : "call", method, args }, { key, exclusive: !concurrent });
 }
 
-/** Evaluate Io source on an available worker. It never overlaps another job on that worker. */
-export function ioEval(code, options) {
+function evalJob(pool, code, options) {
 	let key;
 	try {
 		key = readKey(options);
 	} catch (error) {
 		return Promise.reject(error);
 	}
-	return enqueue({ type: "eval", code }, { key, exclusive: true });
+	return enqueue(pool, { type: "eval", code }, { key, exclusive: true });
+}
+
+/**
+ * Stop the default pool and reject all queued and in-flight jobs.
+ * @deprecated Use `IoPool#dispose()`.
+ */
+export async function closeIo() {
+	if (currentPool) await stopPool(currentPool, new Error("Io worker pool closed"));
+}
+
+/**
+ * Call a Lobby method on the default pool.
+ * @deprecated Use `IoPool#call()`.
+ */
+export function ioCall(method, args, options) {
+	return callJob(currentPool, method, args, options);
+}
+
+/**
+ * Evaluate Io source on the default pool.
+ * @deprecated Use `IoPool#eval()`.
+ */
+export function ioEval(code, options) {
+	return evalJob(currentPool, code, options);
 }

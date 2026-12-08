@@ -28,7 +28,9 @@ const vm = await Io.load({
 	wasm: wasmPath === undefined ? undefined : await compileWasm(wasmPath),
 	timeSlice,
 });
-const writeOutput = (output) => process.stdout.write(output);
+// Output goes to the main thread, which hands it to the pool's onOutput listeners
+// or writes it to process.stdout. It is posted before the job's result.
+const writeOutput = (output) => parentPort.postMessage({ output });
 
 try {
 	for (const file of ioFiles) {
@@ -119,7 +121,10 @@ function finishSpawned(id, response) {
 		reportExit();
 		return;
 	}
-	parentPort.postMessage({ id, ...response, exitCode: null });
+	// `done` runs inside the VM's scheduler tick, and the VM hands over what the call
+	// printed only when that tick ends. Post the result after it, so that the call's
+	// output reaches the main thread first.
+	queueMicrotask(() => parentPort.postMessage({ id, ...response, exitCode: null }));
 }
 
 function spawnCall(job) {
